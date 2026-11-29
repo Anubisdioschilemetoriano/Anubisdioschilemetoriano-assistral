@@ -111,7 +111,7 @@ input[type=range]{width:130px;accent-color:var(--gold);cursor:pointer}
   <button class="btn2" id="tool-go" style="width:100%;margin-top:8px;background:var(--gold);color:#000;font-weight:bold">⚡ INYECTAR PODER</button>
   <pre id="tool-out" style="margin-top:10px;font-size:11px;color:var(--gold2);white-space:pre-wrap;word-break:break-all;background:#000;padding:10px;border-radius:8px;border:1px solid var(--line);min-height:50px;max-height:200px;overflow:auto">— Esperando materia prima —</pre>
 </div>
-<h3>🎨 Skins</h3><div class="themes"><div class="tdot on" data-t="" style="background:#9d4edd;color:#9d4edd"></div><div class="tdot" data-t="sangre" style="background:#ff3b3b;color:#ff3b3b"></div><div class="tdot" data-t="vacio" style="background:#00e5ff;color:#00e5ff"></div><div class="tdot" data-t="esmeralda" style="background:#2ee6a6;color:#2ee6a6"></div></div>
+<h3>🏢 Anubis Corporation</h3><div style="background:rgba(0,0,0,.4);border:1px solid var(--line);border-radius:12px;padding:12px"><div class="row"><input id="cr-url" placeholder="https://semilla.com" style="flex:1;background:#050308;color:var(--txt);border:1px solid var(--line);border-radius:8px;padding:6px;font-size:12px"><button class="btn2" id="cr-go">🕷</button></div><pre id="cr-out" style="font-size:10px;color:var(--gold2);white-space:pre-wrap;word-break:break-all;background:#000;border:1px solid var(--line);border-radius:8px;padding:8px;max-height:120px;overflow:auto">— indice vacio —</pre></div><h3>🎨 Skins</h3><div class="themes"><div class="tdot on" data-t="" style="background:#9d4edd;color:#9d4edd"></div><div class="tdot" data-t="sangre" style="background:#ff3b3b;color:#ff3b3b"></div><div class="tdot" data-t="vacio" style="background:#00e5ff;color:#00e5ff"></div><div class="tdot" data-t="esmeralda" style="background:#2ee6a6;color:#2ee6a6"></div></div>
 <h3>📜 Consola</h3><div id="reason"><span class="cmd">anubis&gt;</span> —</div>
 <h3>🗄 Memoria</h3><div class="row"><button class="btn2" id="clr">Purgar</button><button class="btn2" id="exp">Exportar</button></div>
 </div>
@@ -137,6 +137,7 @@ $("test").onclick=detect;
 document.querySelectorAll(".tdot").forEach(function(d){d.onclick=function(){document.body.className=d.dataset.t;document.querySelectorAll(".tdot").forEach(function(x){x.classList.remove("on");});d.classList.add("on");};});
 $("menu").onclick=function(){$("panel").classList.toggle("open");};
 $("temp").oninput=function(e){$("tv").textContent=e.target.value;};
+function fixCase(c){if(!c)return c;var up=(c.match(/[A-Z]/g)||[]).length;if(c.length>20&&up>c.length*0.5){c=c.toLowerCase();c=c.charAt(0).toUpperCase()+c.slice(1);}return c;}
 function msg(t,c){var d=document.createElement("div");d.className="m "+c;d.textContent=t;$("chat").appendChild(d);$("chat").scrollTop=1e6;}
 function waves(on){$("w1").classList.toggle("go",on);$("w2").classList.toggle("go",on);$("w2").style.animationDelay=".7s";}
 function ask(){var t=$("in").value.trim();if(!t||thinking)return;$("in").value="";thinking=true;$("go").disabled=true;$("anubis").classList.add("think");msg(t,"u");
@@ -147,7 +148,7 @@ var p="system\n"+sys+"\n<|im_end|>\nuser\n"+t+"\n<|im_end|>\nassistant\n";
 if($("t_god").checked)$("reason").innerHTML="<span class='cmd'>PROMPT→</span>\n"+p;
 var body=JSON.stringify({prompt:p,n_predict:+$("np").value,temperature:+$("temp").value,top_p:+$("tp").value,repeat_penalty:+$("rp").value,stop:["<|im_end|>"]});
 var t0=Date.now();
-httpPost("http://127.0.0.1:"+port+"/completion",body,function(txt){try{var d=JSON.parse(txt);var c=(d.content||"").trim();if(!c)c="☥ Núcleos operando al 100%.";
+httpPost("http://127.0.0.1:"+port+"/completion",body,function(txt){try{var d=JSON.parse(txt);var c=fixCase((d.content||"").trim());if(!c)c="☥ Núcleos operando al 100%.";
 var dt=((Date.now()-t0)/1000).toFixed(2);var tps=d.timings&&d.timings.predicted_per_token_ms?(1000/d.timings.predicted_per_token_ms).toFixed(1):"—";
 $("hKa").textContent=tps;$("hLat").textContent=dt+"s";$("anubis").classList.remove("think");msg(c,"a");setState(true,port+" ✅");
 if($("t_god").checked)$("reason").innerHTML+="<span class='cmd'>\nRESPUESTA→</span>\n"+c+"\n<span class='cmd'>TIMINGS→</span>\n"+JSON.stringify(d.timings);
@@ -176,5 +177,6 @@ $("tool-go").onclick=function(){
   },function(e){$("tool-out").textContent="⚠ El Oráculo no responde. Verifica el daemon."});
 };
 msg("☥ Núcleos locales operando al 100%. Sin nube, sin cuotas. Dominancia total sobre el silicio.","s");
+$("cr-go").onclick=function(){var u=$("cr-url").value.trim();if(!u)return;$("cr-out").textContent="⏳ rastreando...";var x=new XMLHttpRequest();x.open("GET","http://127.0.0.1:8082/crawl?url="+encodeURIComponent(u)+"&depth=2&pages=10",true);x.onload=function(){$("cr-out").textContent=x.responseText;};x.onerror=function(){$("cr-out").textContent="⚠ crawler offline";};x.send();};
 detect();setInterval(detect,12000);
 </script></body></html>
