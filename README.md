@@ -1,53 +1,27 @@
-<div align="center">
-  <img src="app/src/main/ic_launcher-playstore.png" alt="Assistral Logo" width="128" height="128">
-  
-  # Assistral
-  A simple WebView wrapper for Mistral Le Chat that blocks unnecessary URLs for a focused chat experience.
-</div>
+# ASSISTRAL vΩ.1-ULTRA-MYTHOS · AnubisBlackOrg
 
-> Google has announced that, starting in 2026/2027, all apps on certified Android devices will require developers to submit personal identity details directly to Google. Since the developers of this app do not agree to this requirement, this app may no longer work on certified Android devices after that time.
+APK nativa Android del sistema Anubis Black Omega.
+Cuerpo: cabina `assistral_os.html` intacta en assets.
+Alma: Kotlin + llama.cpp (Qwen2.5-1.5B GGUF Q5_K_M local).
+Diente nuevo: MYTHOS FORGE, agente de código local 100% gratuito.
 
-## Features
+## MYTHOS FORGE
 
-- 🔒 **Privacy-focused**: Blocks unnecessary URLs and tracking
-- 🎯 **Focused interface**: Clean chat experience without browser distractions  
-- 🔄 **Toggle blocking**: Switch between restricted and unrestricted modes
-- 📁 **File support**: Upload files for analysis and conversation
-- 🎤 **Voice input**: Support for voice conversations
-- 📱 **Lightweight**: Minimal app focused on core functionality
+Agente de programación integrado, equivalente local de un agente CLI tipo
+Claude Code, con costo cero: corre sobre el LLM del dispositivo (llama.cpp).
+Nada de nube, nada de API keys, nada de cuotas.
 
-## Installation
+- `CodeAgent.kt` — sandbox `filesDir/forge`, diff unificado, undo (20 niveles),
+  barrera anti-escape, protocolo JSONL: plan → write → done.
+- Ciclo: LEER → PLANIFICAR (LLM) → DIFF → HITL → ESCRIBIR → AUDITORÍA.
+- API JS: `AnubisBridge.forgeList/forgeRead/forgeWrite/forgeUndo/forgeSystemPrompt/forgeRun`.
 
-[<img src="https://fdroid.gitlab.io/artwork/badge/get-it-on.png"
-alt="Get it on F-Droid"
-height="75">](https://f-droid.org/packages/org.shano.assistral/)
-[<img src="https://brouken.com/img/get-it-on-obtainium.png"
-alt="Get it on Obtanium"
-height="75">](http://apps.obtainium.imranr.dev/redirect.html?r=obtainium://add/https://github.com/shano/assistral)
+## Forja de la APK
 
-Or download the latest APK from the [Releases](https://github.com/shano/assistral/releases) page.
+Push a `main` → Actions compila debug + release → artifact `ASSISTRAL-APK-OMEGA`.
+Requisitos: JDK 17, Android SDK 34, NDK (vía CMake).
 
-## Usage
+## Instalación
 
-The app does not support login via Apple, Microsoft or Google account.
-Please use a web browser for initial sign up if needed.
-
-You can switch on/off blocking by clicking the button at the top right.
-Swipe up a bit to hide the button for a cleaner view.
-
-## License
-
-This app is licensed under the GPLv3.
-
-The app uses:
-- Code from gptAssist (https://github.com/woheller69/gptAssist) which is licensed under the GPLv3
-- Parts from GMaps WV (https://gitlab.com/divested-mobile/maps) which is licensed under the GPLv3
-
-## Contributing
-
-If you find a bug, please open an issue in the Github repository, assuming one does not already exist.
-- Clearly describe the issue including steps to reproduce when it is a bug. In some cases screenshots can be supportive.
-- Make sure you mention the Android version and the device you have used when you encountered the issue.
-- Make your description as precise as possible.
-
-If you know the solution to a bug please report it in the corresponding issue and if possible modify the code and create a pull request.
+`adb install -r app-debug.apk` o abre el APK desde el administrador de archivos.
+Primer arranque: descarga el modelo (~1.1 GB) en Wi-Fi; después todo offline.
