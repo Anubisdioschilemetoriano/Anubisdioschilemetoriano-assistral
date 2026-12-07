@@ -1,27 +1,38 @@
-# ASSISTRAL vΩ.1-ULTRA-MYTHOS · AnubisBlackOrg
+# ASSISTRAL v2.0.0-OMEGA-SUPERIOR · AnubisBlackOrg
 
-APK nativa Android del sistema Anubis Black Omega.
-Cuerpo: cabina `assistral_os.html` intacta en assets.
-Alma: Kotlin + llama.cpp (Qwen2.5-1.5B GGUF Q5_K_M local).
-Diente nuevo: MYTHOS FORGE, agente de código local 100% gratuito.
+Agente autónomo de grado institucional en Android nativo. **Kotlin + Jetpack Compose**.
+Nada de WebView, nada de HTML: binario real, compilable y auditable.
 
-## MYTHOS FORGE
+## Las 4 capas (obligatorias, cableadas desde el arranque)
 
-Agente de programación integrado, equivalente local de un agente CLI tipo
-Claude Code, con costo cero: corre sobre el LLM del dispositivo (llama.cpp).
-Nada de nube, nada de API keys, nada de cuotas.
+| Capa | Módulo | Archivo |
+|---|---|---|
+| ① Razonamiento | planificación + oráculo con fallback LOCAL | `anubis-core/.../reasoning/` |
+| ② Ejecución | lista blanca + dry-run, cero alucinación de acciones | `anubis-core/.../exec/WhitelistExecutor.kt` |
+| ③ Riesgo | exposición, notional, slippage, cadenas + circuit breaker | `anubis-core/.../risk/RiskEngine.kt` |
+| ④ Auditoría | JSONL append-only, export JSON vía SAF | `anubis-core/.../audit/AuditTrail.kt` |
 
-- `CodeAgent.kt` — sandbox `filesDir/forge`, diff unificado, undo (20 niveles),
-  barrera anti-escape, protocolo JSONL: plan → write → done.
-- Ciclo: LEER → PLANIFICAR (LLM) → DIFF → HITL → ESCRIBIR → AUDITORÍA.
-- API JS: `AnubisBridge.forgeList/forgeRead/forgeWrite/forgeUndo/forgeSystemPrompt/forgeRun`.
+## AnubisCore multi-núcleo
+- **Ollama** local (`127.0.0.1:11434`) o LAN.
+- **Router OpenAI-compatible** (`/v1`): OpenRouter, Groq, LM Studio, etc.
+- Fallback **LOCAL** heurístico si ningún núcleo responde. El motor se prueba y se detecta desde Ajustes.
 
-## Forja de la APK
+## HITL configurable
+OFF / CONFIRM (diálogo) / BIOMETRIC (BiometricPrompt). Los comandos destructivos
+jamás corren sin aprobación humana. `DeFiAction.EXECUTE` está deshabilitado por diseño:
+DeFi solo DRY-RUN, sin firma ni broadcast.
 
-Push a `main` → Actions compila debug + release → artifact `ASSISTRAL-APK-OMEGA`.
-Requisitos: JDK 17, Android SDK 34, NDK (vía CMake).
+## Cabina multi-panel
+Índice de módulos · Órbita AnubisCore (Canvas) · Terminal (comandos + oráculo streaming) ·
+Logs con severidad · Heatmap de riesgo · Ajustes.
 
-## Instalación
+## Voz
+TTS es-MX (TextToSpeech) + STT es-MX (RecognizerIntent del sistema, permiso RECORD_AUDIO
+solo al pisar el micrófono).
 
-`adb install -r app-debug.apk` o abre el APK desde el administrador de archivos.
-Primer arranque: descarga el modelo (~1.1 GB) en Wi-Fi; después todo offline.
+## Comandos de terminal
+`help · estado · tools · calc <expr> · risk · plan <objetivo> · defi <ACCION> <usd> <slip%> <cadena> · audit · audit_export`
+
+## Build
+GitHub Actions: `gradle assembleDebug assembleRelease` (JDK 17, Gradle 8.7, AGP 8.5.2,
+Kotlin 2.0.20). Artefacto: **ASSISTRAL-APK-OMEGA**.

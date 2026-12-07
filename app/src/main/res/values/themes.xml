@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.Assistral" parent="Theme.AppCompat.NoActionBar">
+    <style name="Theme.Assistral" parent="android:Theme.Material.NoActionBar">
         <item name="android:windowBackground">#070604</item>
         <item name="android:statusBarColor">#070604</item>
         <item name="android:navigationBarColor">#070604</item>

@@ -1,29 +1,24 @@
 {
   "app_name": "ASSISTRAL",
-  "app_label_version": "vΩ.1-ULTRA-MYTHOS",
+  "app_label_version": "v2.0.0-OMEGA-SUPERIOR",
   "package_id": "org.anubisblack.assistral",
-  "theme": "omega",
   "org": "AnubisBlackOrg",
-  "model": {
-    "repo": "Qwen/Qwen2.5-1.5B-Instruct-GGUF",
-    "file": "qwen2.5-1.5b-instruct-q5_k_m.gguf",
-    "url": "https://huggingface.co/Qwen/Qwen2.5-1.5B-Instruct-GGUF/resolve/main/qwen2.5-1.5b-instruct-q5_k_m.gguf",
-    "context_tokens": 2048,
-    "n_threads": 4,
-    "kv_cache_quant": "Q8_0"
+  "engines": {
+    "default": "OLLAMA_LOCAL",
+    "ollama_url": "http://127.0.0.1:11434",
+    "ollama_model": "qwen3:4b",
+    "openai_compat_base": "https://openrouter.ai/api/v1",
+    "openai_compat_key": "",
+    "openai_compat_model": "deepseek/deepseek-chat"
   },
-  "hitl": {
-    "read": "auto",
-    "write": "session",
-    "destructive": "biometric_every_time",
-    "undo_window_ms": 5000
+  "hitl": { "mode": "CONFIRM", "biometric_for_destructive": true },
+  "risk": {
+    "exposure_max_usd": 500,
+    "notional_max_usd": 1000,
+    "slippage_max_pct": 0.5,
+    "chains_allowed": ["ethereum", "base", "arbitrum"],
+    "circuit_breaker_losses": 3
   },
-  "forge": {
-    "enabled": true,
-    "agent": "MYTHOS-FORGE",
-    "sandbox_root": "forge",
-    "max_undo_depth": 20
-  },
-  "download_model_over_wifi_only": true,
-  "connectors_enabled": true
+  "voice": { "lang": "es-MX", "rate": 1.0, "pitch": 1.0, "speak_replies": true },
+  "defi": { "mode": "DRY_RUN_ONLY", "broadcast_allowed": false, "keys_allowed": false }
 }

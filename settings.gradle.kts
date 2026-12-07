@@ -7,3 +7,4 @@ dependencyResolutionManagement {
 }
 rootProject.name = "Assistral"
 include(":app")
+include(":anubis-core")
