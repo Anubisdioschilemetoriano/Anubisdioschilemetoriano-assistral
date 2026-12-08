@@ -13,7 +13,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -24,12 +24,25 @@ jobs:
           gradle-version: '8.7'
 
       - name: Build APK (debug + release)
-        run: gradle assembleDebug assembleRelease --no-daemon
+        run: |
+          set -o pipefail
+          gradle assembleDebug assembleRelease --no-daemon --stacktrace 2>&1 | tee build.log
 
       - name: Upload APKs
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: ASSISTRAL-APK-OMEGA
           path: |
             app/build/outputs/apk/debug/*.apk
             app/build/outputs/apk/release/*.apk
+
+      - name: Reporta fallo (anotaciones legibles)
+        if: failure()
+        run: |
+          echo "===== ULTIMAS 80 LINEAS DEL LOG ====="
+          tail -80 build.log || true
+          grep -E "e: |error:|FAILURE|What went wrong|Caused by|Exception" build.log | tail -8 > /tmp/errs.txt || true
+          while IFS= read -r line; do
+            [ -n "$line" ] && echo "::error::${line:0:300}"
+          done < /tmp/errs.txt
