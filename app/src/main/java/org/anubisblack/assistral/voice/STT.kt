@@ -1,19 +1,14 @@
 package org.anubisblack.assistral.voice
 
-import android.content.Context
 import android.content.Intent
 import android.speech.RecognizerIntent
-import android.speech.SpeechRecognizer
 
 /**
- * STT es-MX vía RecognizerIntent del sistema. Sin dependencias raras:
- * Android ya trae el oído, solo hay que usarlo.
+ * STT es-MX vía RecognizerIntent del sistema (sin permiso RECORD_AUDIO propio).
+ * Ya no hay `isAvailable`: `SpeechRecognizer.isRecognitionAvailable` devuelve false en Android 11+
+ * sin `<queries>` aunque haya reconocedor. Se lanza el intent y se captura ActivityNotFoundException.
  */
 object STT {
-    const val REQUEST_CODE = 9092
-
-    fun isAvailable(context: Context): Boolean =
-        SpeechRecognizer.isRecognitionAvailable(context)
 
     fun intent(languageTag: String = "es-MX"): Intent =
         Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
@@ -23,7 +18,7 @@ object STT {
             putExtra(RecognizerIntent.EXTRA_PROMPT, "Habla al operador Anubis…")
         }
 
-    /** Devuelve la primera hipótesis del resultado o null. */
+    /** Primera hipótesis del resultado, o null. */
     fun extract(data: Intent?): String? =
-        data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
+        data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.takeIf { it.isNotBlank() }
 }

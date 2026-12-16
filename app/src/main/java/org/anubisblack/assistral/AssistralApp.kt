@@ -1,34 +1,49 @@
 package org.anubisblack.assistral
 
 import android.app.Application
+import org.anubisblack.assistral.voice.VoiceController
 import org.anubisblack.core.audit.AuditTrail
+import org.anubisblack.core.exec.StandardCommands
+import org.anubisblack.core.exec.WhitelistExecutor
 import org.anubisblack.core.llm.EngineRegistry
+import org.anubisblack.core.reasoning.Plan
 import org.anubisblack.core.reasoning.ReasoningEngine
 import org.anubisblack.core.risk.RiskEngine
 import org.anubisblack.core.risk.RiskLimits
-import org.anubisblack.core.tools.ToolRegistry
 import org.anubisblack.core.tools.BuiltinTools
-import org.anubisblack.core.exec.WhitelistExecutor
+import org.anubisblack.core.tools.ToolRegistry
 import java.io.File
-import org.anubisblack.assistral.voice.VoiceController
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * AnubisCore multi-núcleo: un solo contenedor vivo con las 4 capas
- * (razonamiento, ejecución, riesgo, auditoría) cableadas desde el arranque.
+ * Contenedor del AnubisCore: las 4 capas (razonamiento, ejecución, riesgo, auditoría) cableadas
+ * en el arranque. Toda la lógica de comandos vive en :anubis-core (probada en JVM); aquí solo se ensambla.
  */
 class AssistralApp : Application() {
 
     lateinit var audit: AuditTrail
+        private set
     lateinit var executor: WhitelistExecutor
+        private set
     lateinit var risk: RiskEngine
+        private set
     lateinit var reasoning: ReasoningEngine
+        private set
     lateinit var tools: ToolRegistry
+        private set
     lateinit var engines: EngineRegistry
+        private set
+
+    /** Pasos del último plan emitido por el comando `plan` (lo muestra la órbita). */
+    val lastPlanSteps = AtomicInteger(0)
+
     val voice by lazy { VoiceController(this) }
 
     override fun onCreate() {
         super.onCreate()
         audit = AuditTrail(File(filesDir, "audit_omega.jsonl"))
+        installCrashLogger()
+
         tools = ToolRegistry().also { BuiltinTools.registerAll(it) }
         executor = WhitelistExecutor(audit)
         risk = RiskEngine(
@@ -41,9 +56,27 @@ class AssistralApp : Application() {
             ),
             audit
         )
-        engines = EngineRegistry()
+        engines = EngineRegistry(audit)
         reasoning = ReasoningEngine(engines, executor, audit)
-        org.anubisblack.assistral.bridge.CommandRouter.registerDefaults(this)
-        audit.log("SYSTEM", "INFO", "ASSISTRAL 2.0.0-OMEGA-SUPERIOR despierta · 4 capas en pie")
+        StandardCommands.register(executor, engines, risk, tools, reasoning, audit) { plan: Plan ->
+            lastPlanSteps.set(plan.steps.size)
+        }
+        audit.log("SYSTEM", "INFO", "ASSISTRAL ${versionName()} despierta · 4 capas en pie")
+    }
+
+    /** versionName real del APK (una sola fuente de verdad: build.gradle.kts). */
+    fun versionName(): String =
+        runCatching { packageManager.getPackageInfo(packageName, 0).versionName }.getOrNull() ?: "?"
+
+    /** Un cierre inesperado deja huella en la auditoría y luego sigue el manejador del sistema. */
+    private fun installCrashLogger() {
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+            runCatching {
+                audit.log("SYSTEM", "FATAL", "CRASH en ${thread.name}: ${error::class.java.name}: ${error.message?.take(200)}")
+            }
+            previous?.uncaughtException(thread, error)
+        }
     }
 }
+

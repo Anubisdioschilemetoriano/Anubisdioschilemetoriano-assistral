@@ -1,283 +1,482 @@
 package org.anubisblack.assistral.vm
 
 import android.app.Application
+import android.content.ContentResolver
 import android.content.Context
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.anubisblack.assistral.AssistralApp
+import org.anubisblack.assistral.security.SecretBox
+import org.anubisblack.core.chat.ChatSession
+import org.anubisblack.core.exec.StandardCommands
+import org.anubisblack.core.exec.WhitelistExecutor
 import org.anubisblack.core.hitl.HitlMode
-import org.anubisblack.core.llm.ChatMessage
-import org.anubisblack.core.llm.LlmChunk
+import org.anubisblack.core.llm.EndpointPolicy
+import org.anubisblack.core.llm.LlmEngine
 import org.anubisblack.core.llm.OllamaEngine
 import org.anubisblack.core.llm.OpenAiCompatEngine
 import org.anubisblack.core.reasoning.PromptVault
-import org.anubisblack.core.reasoning.Plan
-import org.anubisblack.core.risk.DeFiAction
-import org.anubisblack.core.exec.WhitelistExecutor
+import org.anubisblack.core.risk.RiskHeatmap
 
 /** Fila de log para el panel Logs. */
 data class LogRow(val ts: String, val sev: String, val tag: String, val msg: String)
 
-data class PendingHitl(val action: String, val reason: String)
+/** Acción destructiva a la espera de la aprobación del operador. */
+data class PendingHitl(val input: String, val reason: String)
 
-/** Estado vivo de la cabina multi-panel. */
+/** Eventos de una sola vez hacia la UI (no son estado: no deben repetirse al recomponer). */
+sealed interface UiEvent {
+    data object LaunchStt : UiEvent
+    data object PickExportFile : UiEvent
+}
+
+/** Estado vivo de la cabina. Todo refleja el core: nada de estado fantasma. */
 data class CabinUiState(
-    val terminal: List<String> = listOf("ASSISTRAL v2.0.0-OMEGA-SUPERIOR · escribe help"),
+    val terminal: List<String> = emptyList(),
+    /** Línea viva del oráculo mientras llega el stream (vacía si no hay respuesta en curso). */
+    val streaming: String = "",
+    val busy: Boolean = false,
     val logs: List<LogRow> = emptyList(),
     val logCount: Int = 0,
     val planSteps: Int = 0,
+    val engineType: String = CabinViewModel.TYPE_LOCAL,
     val engineLabel: String = "LOCAL",
+    /** null = sin comprobar; true/false = resultado del último ping. */
+    val engineOnline: Boolean? = null,
     val breakerOpen: Boolean = false,
     val voiceOn: Boolean = true,
     val listening: Boolean = false,
-    val heatmap: List<List<Int>> = List(3) { listOf(1, 1, 1, 1) },
+    val heatmap: List<List<Int>> = RiskHeatmap.build(emptyList()),
     val endpoint: String = "",
     val model: String = "",
+    val hasApiKey: Boolean = false,
     val hitlMode: HitlMode = HitlMode.CONFIRM,
     val pendingHitl: PendingHitl? = null
 )
 
 /**
- * Centro nervioso de la cabina: enruta comandos, chat del oráculo, voz,
- * HITL y ajustes del AnubisCore. Nada de estado fantasma: todo refleja el core.
+ * Capa delgada entre la UI y el AnubisCore. La lógica con reglas (comandos, chat, ventana de contexto,
+ * filtro de pensamiento, riesgo) vive en :anubis-core y está probada en JVM; aquí solo se orquesta
+ * estado de pantalla, persistencia y permisos.
  */
 class CabinViewModel(app: Application) : AndroidViewModel(app) {
 
     private val core = app as AssistralApp
     private val prefs = app.getSharedPreferences("assistral_prefs", Context.MODE_PRIVATE)
+    private val chat = ChatSession(core.engines, core.audit, PromptVault.GUARDIAN)
 
     private val _state = MutableStateFlow(CabinUiState())
     val state: StateFlow<CabinUiState> = _state.asStateFlow()
 
-    /** Evento one-shot: la UI lanza el intent de STT. */
-    val voiceEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
-    /** Evento one-shot: la UI lanza el SAF para exportar auditoría. */
-    val exportEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+    private val _events = Channel<UiEvent>(Channel.BUFFERED)
+    val events = _events.receiveAsFlow()
 
-    private val history = mutableListOf<ChatMessage>(ChatMessage.system(PromptVault.GUARDIAN))
+    private var routeJob: Job? = null
+    @Volatile private var apiKey: String = ""
 
     init {
-        val type = prefs.getString("engineType", "local") ?: "local"
-        val url = prefs.getString("endpoint", "") ?: ""
-        val key = prefs.getString("apiKey", "") ?: ""
-        val model = prefs.getString("model", "") ?: ""
-        _state.value = _state.value.copy(
-            hitlMode = HitlMode.valueOf(prefs.getString("hitl", "CONFIRM") ?: "CONFIRM"),
-            voiceOn = prefs.getBoolean("voice", true),
-            endpoint = url,
-            model = model
-        )
-        if (type != "local" && url.isNotBlank() && model.isNotBlank()) {
-            activate(type, url, key, model, announce = false)
+        val hitl = HitlMode.entries.firstOrNull { it.name == prefs.getString(K_HITL, null) }
+            ?.takeIf { it != HitlMode.OFF } ?: HitlMode.CONFIRM   // OFF ya no existe: HITL perpetuo
+        val voiceOn = prefs.getBoolean(K_VOICE, true)
+        core.voice.enabled = voiceOn
+        apiKey = loadApiKey()
+        _state.update {
+            it.copy(
+                hitlMode = hitl,
+                voiceOn = voiceOn,
+                endpoint = prefs.getString(K_ENDPOINT, "").orEmpty(),
+                model = prefs.getString(K_MODEL, "").orEmpty(),
+                hasApiKey = apiKey.isNotEmpty(),
+                terminal = listOf("ASSISTRAL ${core.versionName()} · escribe help")
+            )
         }
+        restoreEngine()
         refreshStatus()
-        log("comandos: help · estado · risk · tools · calc <expr> · plan <objetivo> · defi <acción> · audit · audit_export")
     }
 
     // ── terminal ──────────────────────────────────────────────────────
 
     fun log(line: String) {
-        _state.value = _state.value.copy(
-            terminal = (_state.value.terminal + line).takeLast(400)
-        )
+        _state.update { it.copy(terminal = (it.terminal + line).takeLast(MAX_TERMINAL_LINES)) }
     }
 
-    fun submit(raw: String) {
+    /** true si la entrada se aceptó (la UI solo limpia el campo en ese caso). */
+    fun submit(raw: String): Boolean {
         val input = raw.trim()
-        if (input.isEmpty()) return
+        if (input.isEmpty()) return false
+        if (input.length > MAX_INPUT) { log("entrada demasiado larga (máx $MAX_INPUT caracteres)"); return false }
+        if (_state.value.busy) { log("ocupado: espera la respuesta o pulsa DETENER"); return false }
         log("operador▸ $input")
-        viewModelScope.launch { route(input) }
+        launchBusy {
+            if (core.executor.isCommand(input)) exec(input) else talk(input)
+        }
+        return true
     }
 
-    private suspend fun route(input: String) {
-        val lower = input.lowercase()
-        val whitelisted = core.executor.list().any { lower == it.name || lower.startsWith(it.name + " ") }
-        when {
-            lower.startsWith("plan ") -> plan(input.removePrefix("plan ").trim())
-            lower.startsWith("defi ") -> defiDryRun(input.removePrefix("defi ").trim())
-            lower == "audit" -> log(core.audit.recent(20).joinToString("\n") { "${it.ts.take(19)} [${it.level}] ${it.tag}: ${it.message}" })
-            lower == "audit_export" -> { log("SAF: elige destino del JSON de auditoría"); exportEvents.tryEmit(Unit) }
-            whitelisted -> exec(input)
-            else -> chat(input)
+    /** Cancela la operación en curso (la llamada HTTP del stream se cancela con ella). */
+    fun stop() {
+        routeJob?.cancel()
+        core.voice.stop()
+    }
+
+    private fun launchBusy(block: suspend () -> Unit) {
+        _state.update { it.copy(busy = true) }
+        routeJob = viewModelScope.launch {
+            try {
+                block()
+            } catch (e: CancellationException) {
+                log("operación detenida")
+                throw e
+            } catch (e: Exception) {
+                core.audit.log("SYSTEM", "ERROR", "fallo interno: ${e::class.java.simpleName}: ${e.message?.take(160)}")
+                log("error interno: ${e.message ?: e::class.java.simpleName}")
+            } finally {
+                _state.update { it.copy(busy = false, streaming = "") }
+                refreshStatus()
+            }
         }
     }
 
-    private suspend fun exec(input: String) {
-        when (val r = core.executor.execute(input)) {
-            is WhitelistExecutor.Result.Ok -> log(r.output)
+    // ── comandos de lista blanca ──────────────────────────────────────
+
+    private suspend fun exec(input: String, approved: Boolean = false) {
+        when (val r = core.executor.execute(input, approved = approved)) {
+            is WhitelistExecutor.Result.Ok -> {
+                val isExport = input.trim().substringBefore(' ').lowercase() == "audit_export"
+                if (isExport && r.output == StandardCommands.EXPORT_SIGNAL) {
+                    log("elige dónde guardar el JSON de auditoría…")
+                    _events.send(UiEvent.PickExportFile)
+                } else {
+                    log(r.output)
+                }
+            }
             is WhitelistExecutor.Result.Rejected -> log("rechazado: ${r.reason}")
             is WhitelistExecutor.Result.NeedsApproval -> {
-                _state.value = _state.value.copy(pendingHitl = PendingHitl(r.command + " " + r.args, r.reason))
-                log("HITL: requiere aprobación humana (${r.reason})")
+                if (_state.value.pendingHitl != null) {
+                    log("ya hay una aprobación pendiente: resuélvela primero")
+                } else {
+                    _state.update { it.copy(pendingHitl = PendingHitl(input.trim(), r.reason)) }
+                    log("HITL: requiere aprobación humana (${r.reason})")
+                }
             }
         }
-        refreshStatus()
     }
 
-    /** Resolución de la puerta HITL (llegada desde HitlDialogs vía la UI). */
-    fun hitlResolved(granted: Boolean) {
+    /** Resolución de la puerta HITL (llega de HitlDialogs vía la UI). */
+    fun hitlResolved(granted: Boolean, method: String, reason: String) {
         val pending = _state.value.pendingHitl ?: return
-        _state.value = _state.value.copy(pendingHitl = null)
-        core.audit.log("HITL", if (granted) "INFO" else "BLOCK", "${pending.action} → ${if (granted) "APROBADO" else "BLOQUEADO"}")
-        if (!granted) { log("HITL bloqueó: ${pending.action}"); refreshStatus(); return }
-        viewModelScope.launch {
-            when (val r = core.executor.execute(pending.action, approved = true)) {
-                is WhitelistExecutor.Result.Ok -> log(r.output)
-                is WhitelistExecutor.Result.Rejected -> log("rechazado: ${r.reason}")
-                is WhitelistExecutor.Result.NeedsApproval -> log("aún requiere aprobación")
-            }
-            refreshStatus()
-        }
-    }
-
-    // ── capas 1 y 3 ───────────────────────────────────────────────────
-
-    private suspend fun plan(objective: String) {
-        val p = core.reasoning.plan(objective)
-        log(core.reasoning.explain(p))
-        refreshStatus(planSteps = p.steps.size)
-    }
-
-    /** DeFi SOLO DRY-RUN: <ACCION> <notionalUsd> <slippagePct> <cadena> */
-    private suspend fun defiDryRun(spec: String) {
-        val p = spec.split(" ")
-        val action = runCatching { DeFiAction.valueOf(p.getOrNull(0)?.uppercase() ?: "DRY_RUN") }
-            .getOrDefault(DeFiAction.DRY_RUN)
-        val verdict = core.risk.evaluate(
-            action,
-            p.getOrNull(1)?.toDoubleOrNull() ?: 0.0,
-            p.getOrNull(2)?.toDoubleOrNull() ?: 0.0,
-            p.getOrNull(3)?.lowercase() ?: "ethereum"
+        _state.update { it.copy(pendingHitl = null) }
+        core.audit.log(
+            "HITL", if (granted) "INFO" else "BLOCK",
+            "${pending.input} → ${if (granted) "APROBADO" else "BLOQUEADO"} ($method)" + if (reason.isNotBlank()) ": $reason" else ""
         )
-        log("DeFi ${verdict.mode}: ${verdict.reasons.ifEmpty { listOf("dentro de límites") }.joinToString("; ")}")
-        refreshStatus()
-    }
-
-    // ── oráculo (capa 1, streaming) ───────────────────────────────────
-
-    private suspend fun chat(input: String) {
-        val engine = core.engines.active()
-        if (engine == null) {
-            log("sin núcleo: configúralo en Ajustes (Ollama / API /v1) o usa comandos de lista blanca")
+        if (!granted) {
+            log("HITL bloqueó: ${pending.input}" + if (reason.isNotBlank()) " ($reason)" else "")
+            refreshStatus()
             return
         }
-        history.add(ChatMessage.user(input))
-        val acc = StringBuilder()
-        engine.stream(history, 1024, 0.6).collect { chunk ->
-            when (chunk) {
-                is LlmChunk.Token -> { acc.append(chunk.text); if (acc.length % 120 < 4) log("oráculo▸ " + acc.takeLast(80)) }
-                is LlmChunk.Done -> {
-                    history.add(ChatMessage.assistant(chunk.fullText))
-                    log("oráculo▸ " + chunk.fullText.take(600))
-                    core.voice.speak(chunk.fullText.take(280))
-                }
-                is LlmChunk.Error -> log("error de núcleo: ${chunk.message}")
+        viewModelScope.launch {
+            try {
+                exec(pending.input, approved = true)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                core.audit.log("SYSTEM", "ERROR", "fallo tras aprobación: ${e.message?.take(160)}")
+                log("error interno: ${e.message ?: e::class.java.simpleName}")
+            } finally {
+                refreshStatus()
             }
         }
-        refreshStatus()
+    }
+
+    // ── oráculo (streaming) ───────────────────────────────────────────
+
+    private suspend fun talk(input: String) {
+        var lastPaint = 0L
+        chat.send(input).collect { ev ->
+            when (ev) {
+                is ChatSession.Event.Partial -> {
+                    val now = System.nanoTime()
+                    if (now - lastPaint >= PAINT_INTERVAL_NS) {   // ~20 fps máx: no recomponer por cada token
+                        lastPaint = now
+                        _state.update { it.copy(streaming = "oráculo▸ " + ev.text.takeLast(MAX_STREAM_CHARS)) }
+                    }
+                }
+                is ChatSession.Event.Final -> {
+                    _state.update { it.copy(streaming = "") }
+                    log("oráculo▸ ${ev.text}")
+                    core.voice.speak(ev.text)
+                }
+                is ChatSession.Event.Failed -> {
+                    _state.update { it.copy(streaming = "") }
+                    log("error de núcleo: ${ev.message}")
+                }
+                ChatSession.Event.NoEngine ->
+                    log("sin núcleo: configúralo en Ajustes (Ollama / API /v1) o usa comandos (help)")
+            }
+        }
+    }
+
+    fun resetConversation() {
+        chat.reset()
+        log("conversación reiniciada")
     }
 
     // ── voz ───────────────────────────────────────────────────────────
 
     fun startVoiceInput() {
-        _state.value = _state.value.copy(listening = true)
-        voiceEvents.tryEmit(Unit)
+        if (_state.value.listening) return
+        _state.update { it.copy(listening = true) }
+        _events.trySend(UiEvent.LaunchStt)
     }
 
     fun onVoiceResult(text: String?) {
-        _state.value = _state.value.copy(listening = false)
+        _state.update { it.copy(listening = false) }
         if (!text.isNullOrBlank()) submit(text)
     }
 
+    fun onVoiceUnavailable() {
+        _state.update { it.copy(listening = false) }
+        log("no hay reconocimiento de voz en este dispositivo (instala/activa el servicio de voz de Google)")
+    }
+
     fun setVoice(on: Boolean) {
-        prefs.edit().putBoolean("voice", on).apply()
+        prefs.edit().putBoolean(K_VOICE, on).apply()
         core.voice.enabled = on
-        _state.value = _state.value.copy(voiceOn = on)
+        if (!on) core.voice.stop()
+        _state.update { it.copy(voiceOn = on) }
     }
 
     fun setHitl(mode: HitlMode) {
-        prefs.edit().putString("hitl", mode.name).apply()
-        _state.value = _state.value.copy(hitlMode = mode)
-        core.audit.log("HITL", "INFO", "modo $mode")
-        log("HITL → $mode")
+        val effective = if (mode == HitlMode.OFF) HitlMode.CONFIRM else mode
+        prefs.edit().putString(K_HITL, effective.name).apply()
+        _state.update { it.copy(hitlMode = effective) }
+        core.audit.log("HITL", "INFO", "modo $effective")
+        log("HITL → $effective")
     }
 
-    // ── AnubisCore: núcleos ───────────────────────────────────────────
+    // ── exportación de auditoría (SAF) ────────────────────────────────
 
-    private fun buildEngine(type: String, url: String, key: String, model: String) = when (type) {
-        "ollama" -> OllamaEngine(url, model)
-        else -> OpenAiCompatEngine(url, key, model)
-    }
-
-    private fun activate(type: String, url: String, key: String, model: String, announce: Boolean = true) {
-        val engine = buildEngine(type, url, key, model)
-        core.engines.register(engine)
-        core.engines.activeId = engine.id
-        prefs.edit().putString("engineType", type).putString("endpoint", url)
-            .putString("apiKey", key).putString("model", model).apply()
-        _state.value = _state.value.copy(engineLabel = engine.displayName, endpoint = url, model = model)
-        if (announce) log("núcleo activo: ${engine.displayName}")
+    fun exportAuditTo(resolver: ContentResolver, uri: Uri?) {
+        if (uri == null) { log("exportación cancelada"); return }
         viewModelScope.launch {
-            val ok = runCatching { engine.ping() }.getOrDefault(false)
-            if (!ok) {
-                _state.value = _state.value.copy(engineLabel = "LOCAL (núcleo sin respuesta)")
-                log("el núcleo no respondió al ping: cae a LOCAL hasta que conteste")
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val bytes = core.audit.exportJson().toByteArray(Charsets.UTF_8)
+                    val out = resolver.openOutputStream(uri, "wt") ?: error("no se pudo abrir el destino")
+                    out.use { it.write(bytes) }
+                    bytes.size
+                }
+            }
+            result.onSuccess {
+                core.audit.log("EXPORT", "INFO", "auditoría exportada ($it bytes)")
+                log("auditoría exportada a JSON ($it bytes)")
+            }.onFailure {
+                core.audit.log("EXPORT", "ERROR", "falló la exportación: ${it.message?.take(120)}")
+                log("falló la exportación: ${it.message}")
             }
             refreshStatus()
         }
     }
 
-    suspend fun testCore(type: String, url: String, key: String, model: String): String {
-        if (type != "local" && (url.isBlank() || model.isBlank())) return "endpoint y modelo son obligatorios"
-        return try {
-            val engine = buildEngine(type, url, key, model)
-            val ok = engine.ping()
-            if (ok) {
-                activate(type, url, key, model)
-                "NÚCLEO OK · ${engine.displayName} activo"
-            } else {
-                core.audit.log("CORE", "WARN", "ping falló para $type $url")
-                "sin respuesta del núcleo (HTTP/ping). Revisa URL y que el servicio esté en pie."
+    // ── AnubisCore: núcleos ───────────────────────────────────────────
+
+    private fun buildEngine(type: String, url: String, key: String, model: String): LlmEngine = when (type) {
+        TYPE_OLLAMA -> OllamaEngine(url, model)
+        else -> OpenAiCompatEngine(url, key, model)
+    }
+
+    /** Valida el endpoint con la política de red; devuelve la URL normalizada o un mensaje de error. */
+    private fun validEndpoint(raw: String): Pair<String?, String?> =
+        when (val v = EndpointPolicy.validate(raw)) {
+            is EndpointPolicy.Verdict.Ok -> v.url to null
+            is EndpointPolicy.Verdict.Rejected -> null to v.reason
+        }
+
+    private fun restoreEngine() {
+        val type = prefs.getString(K_ENGINE_TYPE, TYPE_LOCAL) ?: TYPE_LOCAL
+        val url = prefs.getString(K_ENDPOINT, "").orEmpty()
+        val model = prefs.getString(K_MODEL, "").orEmpty()
+        if (type == TYPE_LOCAL || url.isBlank() || model.isBlank()) return
+        val (valid, why) = validEndpoint(url)
+        if (valid == null) {
+            core.audit.log("CORE", "WARN", "endpoint guardado rechazado por la política de red: $why")
+            log("endpoint guardado rechazado: $why")
+            return
+        }
+        register(type, valid, apiKey, model, announce = false)
+        pingInBackground()
+    }
+
+    private fun register(type: String, url: String, key: String, model: String, announce: Boolean) {
+        val engine = buildEngine(type, url, key, model)
+        core.engines.register(engine)
+        core.engines.activeId = engine.id
+        _state.update { it.copy(engineOnline = null, endpoint = url, model = model) }
+        if (announce) log("núcleo activo: ${engine.displayName}")
+    }
+
+    private fun pingInBackground() {
+        val engine = core.engines.active() ?: return
+        viewModelScope.launch {
+            val ok = try { engine.ping() } catch (e: CancellationException) { throw e } catch (_: Exception) { false }
+            if (core.engines.active()?.id == engine.id) {
+                _state.update { it.copy(engineOnline = ok) }
+                if (!ok) {
+                    core.audit.log("CORE", "WARN", "${engine.id} sin respuesta al ping")
+                    log("el núcleo ${engine.displayName} no responde: revisa URL, red y que el servicio esté en pie")
+                }
             }
+            refreshStatus()
+        }
+    }
+
+    /** Vuelve al modo LOCAL (sin LLM, solo comandos y plan heurístico). */
+    fun useLocal(): String {
+        core.engines.clearActive()
+        prefs.edit().putString(K_ENGINE_TYPE, TYPE_LOCAL).apply()
+        _state.update { it.copy(engineOnline = null) }
+        core.audit.log("CORE", "INFO", "modo LOCAL activado")
+        refreshStatus()
+        return "modo LOCAL activo: sin LLM; los comandos siguen disponibles"
+    }
+
+    /** Prueba el núcleo y SOLO si responde lo activa y lo guarda. */
+    suspend fun testCore(type: String, url: String, keyInput: String, model: String): String {
+        if (type == TYPE_LOCAL) return useLocal()
+        if (url.isBlank() || model.isBlank()) return "endpoint y modelo son obligatorios"
+        val (valid, why) = validEndpoint(url)
+        if (valid == null) return "endpoint rechazado: $why"
+        val key = keyInput.ifBlank { apiKey }
+        return try {
+            val engine = buildEngine(type, valid, key, model)
+            if (!engine.ping()) {
+                core.audit.log("CORE", "WARN", "ping falló para $type $valid")
+                "sin respuesta del núcleo. Revisa URL, red, clave y que el servicio esté en pie."
+            } else {
+                persistEngine(type, valid, key, model)
+                register(type, valid, key, model, announce = true)
+                _state.update { it.copy(engineOnline = true) }
+                refreshStatus()
+                "NÚCLEO OK · ${engine.displayName} activo"
+            }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
-            core.audit.log("CORE", "ERROR", "prueba de núcleo falló: ${e.message}")
+            core.audit.log("CORE", "ERROR", "prueba de núcleo falló: ${e.message?.take(160)}")
             "fallo: ${e.message}"
         }
     }
 
-    suspend fun detectModels(type: String, url: String, key: String): String {
+    suspend fun detectModels(type: String, url: String, keyInput: String): String {
+        if (type == TYPE_LOCAL) return "el modo LOCAL no usa modelos"
         if (url.isBlank()) return "endpoint vacío"
+        val (valid, why) = validEndpoint(url)
+        if (valid == null) return "endpoint rechazado: $why"
         return try {
-            val engine = buildEngine(type, url, key, "probe")
-            val models = engine.listModels()
-            if (models.isEmpty()) "el endpoint no devolvió modelos"
-            else "modelos: " + models.take(12).joinToString(", ")
+            val models = buildEngine(type, valid, keyInput.ifBlank { apiKey }, "probe").listModels()
+            if (models.isEmpty()) "el endpoint no devolvió modelos" else "modelos: " + models.take(12).joinToString(", ")
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             "detección falló: ${e.message}"
         }
     }
 
+    fun clearApiKey() {
+        apiKey = ""
+        prefs.edit().remove(K_API_KEY_LEGACY).remove(K_API_KEY_SEALED).apply()
+        _state.update { it.copy(hasApiKey = false) }
+        core.audit.log("CORE", "INFO", "API key borrada del dispositivo")
+        log("API key borrada del dispositivo")
+    }
+
+    private fun persistEngine(type: String, url: String, key: String, model: String) {
+        apiKey = key
+        val sealed = if (key.isEmpty()) "" else SecretBox.seal(key)
+        prefs.edit().apply {
+            putString(K_ENGINE_TYPE, type).putString(K_ENDPOINT, url).putString(K_MODEL, model)
+            remove(K_API_KEY_LEGACY)                      // jamás en claro
+            if (sealed == null) {
+                remove(K_API_KEY_SEALED)                  // sin Keystore: la clave vive solo en memoria
+                core.audit.log("CORE", "WARN", "Keystore no disponible: la API key no se guardó (solo en memoria)")
+            } else {
+                putString(K_API_KEY_SEALED, sealed)
+            }
+        }.apply()
+        _state.update { it.copy(hasApiKey = key.isNotEmpty()) }
+    }
+
+    /** Lee la clave cifrada; migra y borra la antigua en texto claro si existía. */
+    private fun loadApiKey(): String {
+        val legacy = prefs.getString(K_API_KEY_LEGACY, "").orEmpty()
+        if (legacy.isNotEmpty()) {
+            val sealed = SecretBox.seal(legacy)
+            prefs.edit().remove(K_API_KEY_LEGACY).apply {
+                if (sealed != null) putString(K_API_KEY_SEALED, sealed)
+            }.apply()
+            core.audit.log("SYSTEM", "INFO", "API key migrada de texto claro a almacenamiento cifrado")
+            return legacy
+        }
+        val sealed = prefs.getString(K_API_KEY_SEALED, "").orEmpty()
+        return if (sealed.isEmpty()) "" else SecretBox.open(sealed).orEmpty()
+    }
+
     // ── estado agregado ───────────────────────────────────────────────
 
-    fun refreshStatus(planSteps: Int = _state.value.planSteps) {
+    fun refreshStatus() {
         val events = core.audit.recent(200)
-        val b = core.risk.breakerOpen()
-        _state.value = _state.value.copy(
-            engineLabel = core.engines.active()?.displayName ?: "LOCAL",
-            breakerOpen = b,
-            logCount = events.size,
-            planSteps = planSteps,
-            logs = events.map { LogRow(it.ts.take(19), it.level, it.tag, it.message) },
-            heatmap = listOf(
-                listOf(1, 1, if (b) 3 else 1, 1),
-                listOf(2, 2, if (b) 3 else 2, 1),
-                listOf(if (_state.value.pendingHitl != null) 3 else 2, 2, 3, 2)
+        val active = core.engines.active()
+        _state.update {
+            it.copy(
+                engineType = when (active?.id) {
+                    null -> TYPE_LOCAL
+                    "OLLAMA_LOCAL" -> TYPE_OLLAMA
+                    else -> TYPE_OPENAI
+                },
+                engineLabel = active?.displayName ?: "LOCAL",
+                breakerOpen = core.risk.breakerOpen(),
+                logCount = events.size,
+                planSteps = core.lastPlanSteps.get(),
+                logs = events.map { e -> LogRow(e.ts.take(19), e.level, e.tag, e.message) },
+                heatmap = RiskHeatmap.build(events)
             )
-        )
+        }
+    }
+
+    override fun onCleared() {
+        core.voice.stop()
+        super.onCleared()
+    }
+
+    companion object {
+        const val TYPE_LOCAL = "local"
+        const val TYPE_OLLAMA = "ollama"
+        const val TYPE_OPENAI = "openai"
+
+        private const val K_ENGINE_TYPE = "engineType"
+        private const val K_ENDPOINT = "endpoint"
+        private const val K_MODEL = "model"
+        private const val K_API_KEY_LEGACY = "apiKey"
+        private const val K_API_KEY_SEALED = "apiKeySealed"
+        private const val K_HITL = "hitl"
+        private const val K_VOICE = "voice"
+
+        private const val MAX_TERMINAL_LINES = 400
+        private const val MAX_INPUT = 2000
+        private const val MAX_STREAM_CHARS = 1500
+        private const val PAINT_INTERVAL_NS = 50_000_000L
     }
 }

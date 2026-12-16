@@ -15,3 +15,9 @@
 local.properties
 .aider*
 /test/screenshots/
+
+# Firma y artefactos: jamás al repositorio
+*.jks
+*.keystore
+**/build/
+build.log
