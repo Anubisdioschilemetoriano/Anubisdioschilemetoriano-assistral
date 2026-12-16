@@ -4,6 +4,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
  * Registro universal de herramientas: cualquier capacidad, en cualquier
@@ -23,7 +24,6 @@ class Tool(
 
 class ToolRegistry {
 
-    private val json = Json { prettyPrint = true }
     private val tools = LinkedHashMap<String, Tool>()
 
     fun register(tool: Tool) { tools[tool.name] = tool }
@@ -32,13 +32,29 @@ class ToolRegistry {
     fun names() = tools.keys.toList()
     fun all() = tools.values.toList()
 
+    /**
+     * Invoca una herramienta. Argumentos mal formados ya no se convierten en `{}` en silencio:
+     * se devuelve un error claro para que el agente (o el operador) pueda corregir la llamada.
+     */
     suspend fun invoke(name: String, argsJson: String): ToolResult {
         val tool = tools[name] ?: return ToolResult(false, "herramienta inexistente: $name")
-        val args: JsonObject = try {
-            if (argsJson.isBlank()) buildJsonObject { }
-            else json.parseToJsonElement(argsJson).let { it as? JsonObject ?: buildJsonObject { } }
-        } catch (_: Exception) { buildJsonObject { } }
-        return try { tool.fn(args) } catch (e: Exception) { ToolResult(false, "error: ${e.message}") }
+        val args: JsonObject = if (argsJson.isBlank()) {
+            JsonObject(emptyMap())
+        } else {
+            val parsed = try {
+                Json.parseToJsonElement(argsJson)
+            } catch (e: IllegalArgumentException) {   // SerializationException hereda de IllegalArgumentException
+                return ToolResult(false, "JSON de argumentos inválido: ${e.message?.take(120)}")
+            }
+            parsed as? JsonObject ?: return ToolResult(false, "los argumentos deben ser un objeto JSON {…}")
+        }
+        return try {
+            tool.fn(args)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            ToolResult(false, "error: ${e.message}")
+        }
     }
 
     /** Descriptores estilo function-calling para entregarle al LLM. */
