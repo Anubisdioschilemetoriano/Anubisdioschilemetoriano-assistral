@@ -1,34 +1,36 @@
 package org.anubisblack.core.llm
 
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.*
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.cancellation.CancellationException
 
 /** Núcleo Ollama: local (127.0.0.1) o LAN. Sin claves, sin nube. */
 class OllamaEngine(
-    private val baseUrl: String,
+    baseUrl: String,
     private val model: String,
-    private val client: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(300, TimeUnit.SECONDS)
-        .build()
+    private val client: OkHttpClient = defaultHttpClient(10)
 ) : LlmEngine {
 
     override val id = "OLLAMA_LOCAL"
     override val displayName = "Ollama ($model)"
 
-    private val json = Json { ignoreUnknownKeys = true }
+    private val root = baseUrl.trim().trimEnd('/')
 
-    private fun payload(messages: List<ChatMessage>, maxTokens: Int, temperature: Double, stream: Boolean): String {
-        return buildJsonObject {
+    /** Cliente con tope total corto para ping/listado: un servidor colgado ya no bloquea 300 s. */
+    private val quick: OkHttpClient by lazy { client.newBuilder().callTimeout(8, TimeUnit.SECONDS).build() }
+
+    private fun payload(messages: List<ChatMessage>, maxTokens: Int, temperature: Double, stream: Boolean): String =
+        buildJsonObject {
             put("model", model)
             put("stream", stream)
             put("messages", JsonArray(messages.map {
@@ -39,67 +41,51 @@ class OllamaEngine(
                 put("temperature", temperature)
             })
         }.toString()
-    }
 
-    override suspend fun complete(messages: List<ChatMessage>, maxTokens: Int, temperature: Double): String =
-        withContext(Dispatchers.IO) {
-            val req = Request.Builder()
-                .url(baseUrl.trimEnd('/') + "/api/chat")
-                .post(payload(messages, maxTokens, temperature, false).toRequestBody("application/json".toMediaType()))
-                .build()
-            client.newCall(req).execute().use { resp ->
-                val body = resp.body?.string() ?: ""
-                if (!resp.isSuccessful) throw RuntimeException("Ollama HTTP ${resp.code}: $body")
-                json.parseToJsonElement(body).jsonObject["message"]?.jsonObject?.get("content")?.jsonPrimitive?.content ?: ""
-            }
+    private fun chatRequest(body: String): Request =
+        Request.Builder().url("$root/api/chat")
+            .post(body.toRequestBody("application/json".toMediaType()))
+            .build()
+
+    override suspend fun complete(messages: List<ChatMessage>, maxTokens: Int, temperature: Double): String {
+        val req = try {
+            chatRequest(payload(messages, maxTokens, temperature, false))
+        } catch (e: IllegalArgumentException) {
+            throw LlmException("Ollama: URL inválida (${e.message})", e)
         }
-
-    override fun stream(messages: List<ChatMessage>, maxTokens: Int, temperature: Double): Flow<LlmChunk> =
-        callbackFlow {
-            val thread = Thread {
-                var acc = StringBuilder()
-                try {
-                    val req = Request.Builder()
-                        .url(baseUrl.trimEnd('/') + "/api/chat")
-                        .post(payload(messages, maxTokens, temperature, true).toRequestBody("application/json".toMediaType()))
-                        .build()
-                    client.newCall(req).execute().use { resp ->
-                        if (!resp.isSuccessful) { trySend(LlmChunk.Error("Ollama HTTP ${resp.code}")); return@Thread }
-                        val src = resp.body?.source() ?: return@Thread
-                        while (true) {
-                            val line = src.readUtf8Line() ?: break
-                            if (line.isBlank()) continue
-                            val obj = json.parseToJsonElement(line).jsonObject
-                            val msg = obj["message"]?.jsonObject?.get("content")?.jsonPrimitive?.content ?: ""
-                            if (msg.isNotEmpty()) { acc.append(msg); trySend(LlmChunk.Token(msg)) }
-                            if (obj["done"]?.jsonPrimitive?.booleanOrNull == true) break
-                        }
-                    }
-                    trySend(LlmChunk.Done(acc.toString()))
-                } catch (e: Exception) {
-                    trySend(LlmChunk.Error(e.message ?: "error Ollama"))
-                }
-                close()
-            }
-            thread.isDaemon = true
-            thread.start()
-            awaitClose { }
-        }
-
-    override suspend fun listModels(): List<String> = withContext(Dispatchers.IO) {
-        val req = Request.Builder().url(baseUrl.trimEnd('/') + "/api/tags").build()
-        client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) return@use emptyList()
-            val arr = json.parseToJsonElement(resp.body?.string() ?: "{}")
-                .jsonObject["models"]?.jsonArray ?: return@use emptyList()
-            arr.mapNotNull { it.jsonObject["name"]?.jsonPrimitive?.contentOrNull }
+        return client.newCall(req).awaitResponse().use { resp ->
+            val body = withContext(Dispatchers.IO) { resp.body?.string().orEmpty() }
+            if (!resp.isSuccessful) throw LlmException("Ollama HTTP ${resp.code}: ${body.take(300)}")
+            OllamaParsers.parseComplete(body)
         }
     }
 
-    override suspend fun ping(): Boolean = withContext(Dispatchers.IO) {
-        try {
-            client.newCall(Request.Builder().url(baseUrl.trimEnd('/') + "/api/tags").build())
-                .execute().use { it.isSuccessful }
-        } catch (_: Exception) { false }
+    override fun stream(messages: List<ChatMessage>, maxTokens: Int, temperature: Double): Flow<LlmChunk> {
+        val req = try {
+            chatRequest(payload(messages, maxTokens, temperature, true))
+        } catch (e: IllegalArgumentException) {
+            return flowOf(LlmChunk.Error("Ollama: URL inválida (${e.message})"))
+        }
+        return client.streamChunks(req, "Ollama") { OllamaParsers.parseLine(it) }
+    }
+
+    override suspend fun listModels(): List<String> {
+        val req = try {
+            Request.Builder().url("$root/api/tags").build()
+        } catch (_: IllegalArgumentException) {
+            return emptyList()
+        }
+        return quick.newCall(req).awaitResponse().use { resp ->
+            if (!resp.isSuccessful) emptyList()
+            else OllamaParsers.parseModels(withContext(Dispatchers.IO) { resp.body?.string().orEmpty() })
+        }
+    }
+
+    override suspend fun ping(): Boolean = try {
+        quick.newCall(Request.Builder().url("$root/api/tags").build()).awaitResponse().use { it.isSuccessful }
+    } catch (c: CancellationException) {
+        throw c
+    } catch (_: Exception) {
+        false
     }
 }
