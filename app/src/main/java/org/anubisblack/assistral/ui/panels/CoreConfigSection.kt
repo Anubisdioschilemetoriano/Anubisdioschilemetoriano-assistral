@@ -1,21 +1,16 @@
-package org.anubisblack.assistral.ui.settings
+package org.anubisblack.assistral.ui.panels
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -33,21 +28,21 @@ import kotlinx.coroutines.launch
 import org.anubisblack.assistral.ui.theme.Amber
 import org.anubisblack.assistral.ui.theme.Dim
 import org.anubisblack.assistral.ui.theme.Gold
-import org.anubisblack.assistral.ui.theme.Ink
-import org.anubisblack.assistral.ui.theme.Line
 import org.anubisblack.assistral.ui.theme.Obsidian
 import org.anubisblack.assistral.ui.theme.Obsidian2
 import org.anubisblack.assistral.ui.theme.Panel2
+import org.anubisblack.assistral.ui.theme.omegaFieldColors
 import org.anubisblack.assistral.ui.theme.Red
 import org.anubisblack.assistral.vm.CabinViewModel
 import org.anubisblack.core.hitl.HitlMode
 
 /**
- * Ajustes: AnubisCore a mano del operador. Núcleo, endpoint, clave, modelo, HITL y voz.
+ * Configuración del núcleo (sección del panel CONEXIONES): tipo, endpoint, clave, modelo, HITL y voz.
  * Nada se activa sin probarse antes; la API key se guarda cifrada (AndroidKeyStore).
+ * No hace scroll por sí misma: la contiene [ConnectionsPanel].
  */
 @Composable
-fun SettingsScreen(vm: CabinViewModel) {
+fun CoreConfigSection(vm: CabinViewModel) {
     val s by vm.state.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
 
@@ -68,11 +63,8 @@ fun SettingsScreen(vm: CabinViewModel) {
         }
     }
 
-    Column(
-        Modifier.fillMaxSize().padding(12.dp).verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        Text("AJUSTES · ANUBISCORE", color = Gold, style = MaterialTheme.typography.titleMedium)
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text("NÚCLEO · CONFIGURACIÓN", color = Gold, style = MaterialTheme.typography.titleMedium)
 
         Text("Núcleo", color = Dim, style = MaterialTheme.typography.labelMedium)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -84,7 +76,7 @@ fun SettingsScreen(vm: CabinViewModel) {
         if (engine != CabinViewModel.TYPE_LOCAL) {
             Labeled("Endpoint") {
                 OutlinedTextField(
-                    url, { url = it }, Modifier.fillMaxWidth(), singleLine = true, colors = tfColors(),
+                    url, { url = it }, Modifier.fillMaxWidth(), singleLine = true, colors = omegaFieldColors(),
                     placeholder = {
                         Text(
                             if (engine == CabinViewModel.TYPE_OLLAMA) "http://192.168.1.10:11434" else "https://api.openai.com/v1",
@@ -101,7 +93,7 @@ fun SettingsScreen(vm: CabinViewModel) {
             if (engine == CabinViewModel.TYPE_OPENAI) {
                 Labeled("API key (cifrada en este dispositivo)") {
                     OutlinedTextField(
-                        key, { key = it }, Modifier.fillMaxWidth(), singleLine = true, colors = tfColors(),
+                        key, { key = it }, Modifier.fillMaxWidth(), singleLine = true, colors = omegaFieldColors(),
                         visualTransformation = PasswordVisualTransformation(),
                         placeholder = { Text(if (s.hasApiKey) "•••• guardada (vacío = conservarla)" else "sk-…", color = Dim) },
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, capitalization = KeyboardCapitalization.None)
@@ -110,7 +102,7 @@ fun SettingsScreen(vm: CabinViewModel) {
             }
             Labeled("Modelo") {
                 OutlinedTextField(
-                    model, { model = it }, Modifier.fillMaxWidth(), singleLine = true, colors = tfColors(),
+                    model, { model = it }, Modifier.fillMaxWidth(), singleLine = true, colors = omegaFieldColors(),
                     placeholder = { Text(if (engine == CabinViewModel.TYPE_OLLAMA) "qwen3:8b" else "nombre del modelo", color = Dim) },
                     keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None)
                 )
@@ -165,11 +157,6 @@ fun SettingsScreen(vm: CabinViewModel) {
             EngineChip("TTS OFF", !s.voiceOn) { vm.setVoice(false) }
         }
 
-        Button(
-            onClick = { vm.resetConversation() },
-            colors = ButtonDefaults.buttonColors(containerColor = Obsidian2, contentColor = Gold)
-        ) { Text("REINICIAR CONVERSACIÓN") }
-
         if (status.isNotEmpty()) Text(status, color = Amber, style = MaterialTheme.typography.bodySmall)
         Text(
             "El núcleo no se inventa: o responde real, o la barra superior lo marca en rojo.",
@@ -199,8 +186,3 @@ private fun Labeled(label: String, field: @Composable () -> Unit) {
     }
 }
 
-@Composable
-private fun tfColors() = OutlinedTextFieldDefaults.colors(
-    focusedBorderColor = Gold, unfocusedBorderColor = Line, cursorColor = Gold,
-    focusedTextColor = Ink, unfocusedTextColor = Ink
-)
