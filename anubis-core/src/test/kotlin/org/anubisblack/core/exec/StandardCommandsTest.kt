@@ -179,6 +179,9 @@ class StandardCommandsTest {
         assertTrue(out("crypto weak usamos MD5 y RC4 con ECB").let { it.contains("MD5") && it.contains("RC4") && it.contains("ECB") })
         assertTrue(out("crypto weak AES-256-GCM con SHA-256").contains("sin algoritmos débiles"))
         assertTrue(out("crypto pqc").contains("ML-KEM"))
+        assertEquals("SHA-256 ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb", out("crypto hash a"))
+        assertTrue(out("crypto hash \"comillas\" y {llaves}").startsWith("SHA-256 "))   // el texto se escapa como JSON
+        assertTrue(out("crypto hash").startsWith("uso:"))
         assertTrue(out("crypto weak").startsWith("uso:"))
         assertTrue(out("crypto").startsWith("uso:"))
     }

@@ -11,6 +11,8 @@ import org.anubisblack.core.risk.DefiCommand
 import org.anubisblack.core.risk.RiskEngine
 import org.anubisblack.core.tools.Calculator
 import org.anubisblack.core.tools.ToolRegistry
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 
 /**
  * Lista blanca estándar de la cabina. Vive en el núcleo JVM (no en la app Android) para poder
@@ -141,7 +143,7 @@ object StandardCommands {
 
         // ── CRIPTO ────────────────────────────────────────────────────
         executor.register(CommandSpec(
-            "crypto", "crypto weak <texto> | crypto pqc: auditoría de algoritmos débiles y guía post-cuántica",
+            "crypto", "crypto hash <texto> | weak <texto> | pqc: SHA-256, auditoría de algoritmos débiles y guía post-cuántica",
             logArgs = false
         ) { args ->
             val i = args.indexOfFirst { it.isWhitespace() }
@@ -149,8 +151,12 @@ object StandardCommands {
             val rest = if (i < 0) "" else args.substring(i + 1).trim()
             when (sub) {
                 "pqc" -> CryptoAudit.pqcAdvisory()
+                "hash" -> if (rest.isEmpty()) "uso: crypto hash <texto>" else {
+                    val r = tools.invoke("hash", buildJsonObject { put("text", rest) }.toString())
+                    if (r.ok) "SHA-256 ${r.output}" else "error: ${r.output}"
+                }
                 "weak" -> if (rest.isEmpty()) "uso: crypto weak <texto a auditar>" else CryptoAudit.render(CryptoAudit.scan(rest))
-                else -> "uso: crypto weak <texto> | crypto pqc  (hash y base64: tool hash / tool b64)"
+                else -> "uso: crypto hash <texto> | crypto weak <texto> | crypto pqc  (base64: tool b64)"
             }
         })
 
