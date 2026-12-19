@@ -1,7 +1,10 @@
 package org.anubisblack.core.exec
 
 import org.anubisblack.core.audit.AuditTrail
+import org.anubisblack.core.crypto.CryptoAudit
+import org.anubisblack.core.forensics.Forensics
 import org.anubisblack.core.llm.EngineRegistry
+import org.anubisblack.core.memory.MemoryStore
 import org.anubisblack.core.reasoning.Plan
 import org.anubisblack.core.reasoning.ReasoningEngine
 import org.anubisblack.core.risk.DefiCommand
@@ -14,13 +17,19 @@ import org.anubisblack.core.tools.ToolRegistry
  * probarse sin dispositivo. Antes `help` anunciaba `risk`, `breaker_reset`, `plan`, `defi` y
  * `audit` que NO estaban registrados: la cabina prometía comandos que no existían.
  *
- * Comandos destructivos (`audit_export`, `breaker_reset`) devuelven NeedsApproval y exigen HITL.
+ * Comandos destructivos (`audit_export`, `breaker_reset`, `mem_del`, `mem_prune`, `mem_dedup`,
+ * `mem_export`) devuelven NeedsApproval y exigen HITL.
  * DeFi es SIEMPRE dry-run: aquí no existe ninguna ruta que firme o transmita nada.
  */
 object StandardCommands {
 
     /** Salida de `audit_export`: la UI lo interpreta como "abre el selector de archivo". */
     const val EXPORT_SIGNAL = "EXPORT_READY"
+
+    /** Salida de `mem_export`: la UI abre el selector de archivo para la memoria. */
+    const val MEM_EXPORT_SIGNAL = "MEM_EXPORT_READY"
+
+    private const val LIST_LIMIT = 20
 
     fun register(
         executor: WhitelistExecutor,
@@ -29,6 +38,7 @@ object StandardCommands {
         tools: ToolRegistry,
         reasoning: ReasoningEngine,
         audit: AuditTrail,
+        memory: MemoryStore,
         onPlan: (Plan) -> Unit = {}
     ) {
         executor.register(CommandSpec("help", "lista los comandos de la lista blanca", acceptsArgs = false) { _ ->
@@ -84,6 +94,66 @@ object StandardCommands {
             "circuit breaker rearmado"
         })
 
+        // ── MEMORIA ───────────────────────────────────────────────────
+        executor.register(CommandSpec(
+            "mem", "mem [add <texto> | show <id> | find <texto>]: memoria persistente local",
+            logArgs = false
+        ) { args -> memCommand(memory, args) })
+
+        executor.register(CommandSpec(
+            "mem_del", "mem_del <id>: borra una nota de la memoria (requiere aprobación)",
+            destructive = true, validate = { a -> if (a.trim().toIntOrNull() == null) "uso: mem_del <id numérico>" else null }
+        ) { args ->
+            val id = args.trim().toInt()
+            if (memory.remove(id)) "nota #$id borrada" else "no se borró: no existe #$id o no se pudo guardar"
+        })
+
+        executor.register(CommandSpec(
+            "mem_prune", "mem_prune <n>: conserva solo las n notas más recientes (requiere aprobación)",
+            destructive = true,
+            validate = { a ->
+                val n = a.trim().toIntOrNull()
+                if (n == null || n < 0) "uso: mem_prune <n> con n entero ≥ 0" else null
+            }
+        ) { args ->
+            val n = args.trim().toInt()
+            val dropped = memory.prune(n)
+            "podadas $dropped notas; quedan ${memory.size()}"
+        })
+
+        executor.register(CommandSpec(
+            "mem_dedup", "elimina notas duplicadas exactas, conserva la más antigua (requiere aprobación)",
+            destructive = true, acceptsArgs = false
+        ) { _ ->
+            val removed = memory.dedup()
+            "duplicados eliminados: $removed; quedan ${memory.size()}"
+        })
+
+        executor.register(CommandSpec(
+            "mem_export", "exporta la memoria a un JSON que tú eliges (requiere aprobación)",
+            destructive = true, acceptsArgs = false
+        ) { _ -> if (memory.size() == 0) "memoria vacía: nada que exportar" else MEM_EXPORT_SIGNAL })
+
+        // ── FORENSIC ──────────────────────────────────────────────────
+        executor.register(CommandSpec("forensic", "analiza la auditoría propia en busca de anomalías", acceptsArgs = false) { _ ->
+            Forensics.render(Forensics.analyze(audit.recent(FORENSIC_WINDOW), audit.failedWrites))
+        })
+
+        // ── CRIPTO ────────────────────────────────────────────────────
+        executor.register(CommandSpec(
+            "crypto", "crypto weak <texto> | crypto pqc: auditoría de algoritmos débiles y guía post-cuántica",
+            logArgs = false
+        ) { args ->
+            val i = args.indexOfFirst { it.isWhitespace() }
+            val sub = (if (i < 0) args else args.substring(0, i)).trim().lowercase()
+            val rest = if (i < 0) "" else args.substring(i + 1).trim()
+            when (sub) {
+                "pqc" -> CryptoAudit.pqcAdvisory()
+                "weak" -> if (rest.isEmpty()) "uso: crypto weak <texto a auditar>" else CryptoAudit.render(CryptoAudit.scan(rest))
+                else -> "uso: crypto weak <texto> | crypto pqc  (hash y base64: tool hash / tool b64)"
+            }
+        })
+
         executor.register(CommandSpec("plan", "plan <objetivo>: plan numerado vía núcleo (o heurístico LOCAL)") { args ->
             if (args.isBlank()) {
                 "uso: plan <objetivo>"
@@ -107,5 +177,44 @@ object StandardCommands {
                 }
             }
         })
+    }
+
+    private const val FORENSIC_WINDOW = 5000
+
+    private fun memCommand(memory: MemoryStore, args: String): String {
+        val i = args.indexOfFirst { it.isWhitespace() }
+        val sub = (if (i < 0) args else args.substring(0, i)).trim().lowercase()
+        val rest = if (i < 0) "" else args.substring(i + 1).trim()
+        val warn = memory.loadWarning?.let { "AVISO: $it\n" } ?: ""
+        return warn + when (sub) {
+            "", "list" -> {
+                val latest = memory.all().takeLast(LIST_LIMIT)
+                if (latest.isEmpty()) "(memoria vacía) · mem add <texto> para guardar una nota"
+                else latest.joinToString("\n") { "  #${it.id} ${it.ts.take(10)} ${preview(it.text)}" } +
+                    "\n${memory.size()}/${memory.maxEntries} notas" +
+                    if (memory.size() > latest.size) " (se muestran las ${latest.size} más recientes)" else ""
+            }
+            "add" -> when (val r = memory.add(rest)) {
+                is MemoryStore.AddResult.Added -> "guardada #${r.entry.id} (${memory.size()}/${memory.maxEntries})"
+                is MemoryStore.AddResult.Refused -> "no guardada: ${r.reason}"
+            }
+            "show" -> {
+                val id = rest.toIntOrNull()
+                if (id == null) "uso: mem show <id>"
+                else memory.get(id)?.let { "#${it.id} ${it.ts.take(19)}\n${it.text}" } ?: "no existe #$id"
+            }
+            "find" -> {
+                if (rest.isEmpty()) "uso: mem find <texto>"
+                else memory.all().filter { it.text.contains(rest, ignoreCase = true) }.takeLast(LIST_LIMIT)
+                    .joinToString("\n") { "  #${it.id} ${it.ts.take(10)} ${preview(it.text)}" }
+                    .ifEmpty { "sin coincidencias" }
+            }
+            else -> "uso: mem [list | add <texto> | show <id> | find <texto>]  ·  borrar/podar/exportar: mem_del, mem_prune, mem_dedup, mem_export"
+        }
+    }
+
+    private fun preview(t: String, max: Int = 80): String {
+        val one = t.replace(Regex("\\s+"), " ")
+        return if (one.length <= max) one else one.take(max) + "…"
     }
 }
