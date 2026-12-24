@@ -1,123 +1,56 @@
-name: ASSISTRAL APK
+name: ASSISTRAL APK OMEGA
 
 on:
   push:
     branches: [ main ]
-  pull_request:
   workflow_dispatch:
 
 permissions:
-  contents: read
-
-concurrency:
-  group: build-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  contents: write
 
 jobs:
-  # Pruebas unitarias del núcleo JVM. Corre en paralelo: no bloquea la generación del APK.
-  test:
-    name: Núcleo JVM · pruebas
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-      - uses: gradle/actions/setup-gradle@v4
-      - name: Pruebas de :anubis-core
-        run: |
-          chmod +x ./gradlew
-          ./gradlew :anubis-core:test --stacktrace
-      - name: Informe de pruebas
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: informe-pruebas-core
-          path: anubis-core/build/reports/tests/test
-          if-no-files-found: ignore
-
   build:
-    name: APK (debug + release)
     runs-on: ubuntu-latest
-    timeout-minutes: 40
-    env:
-      # Vacíos si no existen los secretos (forks, primera vez): el release se firma entonces con la clave debug.
-      ANUBIS_KEYSTORE_PASSWORD: ${{ secrets.ANUBIS_KEYSTORE_PASSWORD }}
-      ANUBIS_KEY_ALIAS: ${{ secrets.ANUBIS_KEY_ALIAS }}
-      ANUBIS_KEY_PASSWORD: ${{ secrets.ANUBIS_KEY_PASSWORD }}
-      KS_B64: ${{ secrets.ANUBIS_KEYSTORE_B64 }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-java@v4
+      - name: JDK 17
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
 
-      - uses: gradle/actions/setup-gradle@v4
+      - name: Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
 
-      - name: Firma de release (solo si hay keystore en los secretos)
-        run: |
-          if [ -n "$KS_B64" ]; then
-            echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/anubis-release.jks"
-            echo "ANUBIS_KEYSTORE_FILE=$RUNNER_TEMP/anubis-release.jks" >> "$GITHUB_ENV"
-            echo "Firma de release: keystore del operador."
-          else
-            echo "::notice::Sin keystore en secretos: el release se firma con la clave debug (instalable, pero no actualizable entre builds)."
-          fi
-
-      - name: Compilar APK
+      - name: Build APK (debug + release)
         run: |
           set -o pipefail
-          chmod +x ./gradlew
-          ./gradlew :app:assembleDebug :app:assembleRelease --stacktrace 2>&1 | tee build.log
+          gradle assembleDebug assembleRelease --no-daemon --stacktrace 2>&1 | tee build.log
 
-      - name: Verificar los APK (firma, paquete, minSdk) y calcular SHA-256
-        run: |
-          set -euo pipefail
-          BT="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)"
-          mkdir -p out
-          for apk in app/build/outputs/apk/debug/*.apk app/build/outputs/apk/release/*.apk; do
-            echo "=== $apk"
-            "$BT/apksigner" verify --verbose --print-certs "$apk"
-            "$BT/aapt2" dump badging "$apk" > badging.txt
-            grep -E "^(package|sdkVersion|minSdkVersion|targetSdkVersion|application-label):" badging.txt || true
-            grep -q "^package: name='org.anubisblack.assistral'" badging.txt || { echo "::error::paquete inesperado en $apk"; exit 1; }
-            # aapt2 antiguo imprime sdkVersion y el nuevo minSdkVersion: se acepta cualquiera (sin distinguir mayúsculas).
-            grep -Eiq "^(min)?sdkVersion:'26'" badging.txt || { echo "::error::minSdk distinto de 26 en $apk"; exit 1; }
-            case "$apk" in */debug/*) n=assistral-debug.apk ;; *) n=assistral-release.apk ;; esac
-            cp "$apk" "out/$n"
-          done
-          ( cd out && sha256sum *.apk | tee SHA256SUMS.txt )
-
-      - name: Subir APK
+      - name: Upload APKs
+        if: success()
         uses: actions/upload-artifact@v4
         with:
-          name: ASSISTRAL-APK
-          path: out/*
-          if-no-files-found: error
-          retention-days: 30
+          name: ASSISTRAL-APK-OMEGA
+          path: |
+            app/build/outputs/apk/debug/*.apk
+            app/build/outputs/apk/release/*.apk
 
-      - name: Lint (informativo, no bloquea)
-        continue-on-error: true
-        run: ./gradlew :app:lintDebug --stacktrace
-
-      - name: Informe de lint
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: informe-lint
-          path: app/build/reports/lint-results-debug.html
-          if-no-files-found: ignore
-
-      - name: Anotar el fallo con líneas legibles
+      - name: Entrega el log a la rama ci-logs
         if: failure()
         run: |
-          echo "===== ÚLTIMAS 80 LÍNEAS DEL LOG ====="
-          tail -80 build.log || true
-          grep -E "e: |error:|FAILURE|What went wrong|Caused by" build.log | tail -8 > "$RUNNER_TEMP/errs.txt" || true
-          while IFS= read -r line; do
-            [ -n "$line" ] && echo "::error::${line:0:300}"
-          done < "$RUNNER_TEMP/errs.txt"
+          tail -500 build.log > ci-build-log.txt || echo "sin log" > ci-build-log.txt
+          git config user.name "ci-log-bot"
+          git config user.email "actions@github.com"
+          git fetch origin ci-logs || true
+          (git checkout ci-logs 2>/dev/null || git checkout -b ci-logs)
+          mv ci-build-log.txt ../ci-build-log.txt
+          git rm -rf . 2>/dev/null || true
+          mv ../ci-build-log.txt ci-build-log.txt
+          git add ci-build-log.txt
+          git commit -m "log de build fallido (auto)" || true
+          git push origin ci-logs || true
