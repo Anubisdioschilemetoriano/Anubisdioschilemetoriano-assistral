@@ -57,7 +57,7 @@ object HitlDialogs {
     private fun biometric(activity: FragmentActivity, action: String, deliver: (HitlDecision) -> Unit) {
         val can = BiometricManager.from(activity).canAuthenticate(AUTHENTICATORS)
         if (can != BiometricManager.BIOMETRIC_SUCCESS) {
-            deliver(HitlDecision(false, "biometric", "biometría/credencial no disponible (código $can): cambia a CONFIRM en Ajustes"))
+            deliver(HitlDecision(false, "biometric", "biometría/credencial no disponible (código $can): cambia a CONFIRM en CONEXIONES"))
             return
         }
         runCatching {

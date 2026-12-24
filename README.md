@@ -41,9 +41,23 @@ Guarda el `.jks` y la contraseña en un gestor de contraseñas. Si los pierdes, 
 
 ## Uso
 
-Terminal (pestaña ▸): escribe `help`. Comandos: `estado · tools · tool <nombre> [json] · calc <expr> · risk · audit · plan <objetivo> · defi <ACCIÓN> <monto> <slippage%> <cadena> · audit_export* · breaker_reset*` (`*` = pide aprobación). Cualquier otro texto va al oráculo si hay un núcleo activo. Frases como "estado de mi pedido" van al oráculo, no disparan `estado`.
+Cabina: panel de comandos (un botón con menú propio por función) + área de ejecución + estado permanente. En teléfono vertical los botones van en una franja superior y el estado en chips; en pantallas anchas (≥720 dp) son tres columnas. Las entradas de menú sin motor detrás salen atenuadas con el motivo (nada se simula): OSINT y REPOSITORIO REA están en fase 2.
 
-Núcleo (Ajustes): **Ollama** (`http://IP-de-tu-PC:11434`, el servicio debe escuchar en la LAN) o **API /v1** (`https://…/v1` + clave). Se prueba antes de activarse. `http://` solo se acepta hacia red local; hosts públicos exigen `https://`. La API key se guarda cifrada (AES-GCM, AndroidKeyStore).
+| Botón | Qué hace de verdad |
+|---|---|
+| EJECUTAR | single-shot al oráculo, `plan <objetivo>`, `help`, reiniciar contexto |
+| MEMORIA | notas locales persistentes: `mem [add\|show\|find]`, `mem_del*`, `mem_prune*`, `mem_dedup*`, `mem_export*` |
+| CRIPTO | `crypto hash <texto>`, `crypto weak <texto>` (MD5, SHA-1, DES/3DES, RC4, ECB, RSA<2048, TLS viejo…), `crypto pqc` (ML-KEM / ML-DSA / SLH-DSA) |
+| FORENSIC | `forensic` (anomalías de la auditoría propia, con evidencia), `audit`, `audit_export*` |
+| TOPOLOGÍA | órbita de módulos y mapa de riesgo |
+| INTEGRAR | inyectar / restablecer el prompt de sistema del oráculo (no toca la lista blanca ni el HITL) |
+| CONEXIONES | estado, latencia medida y última sincronización del núcleo; configuración del núcleo |
+
+Otros comandos: `estado · tools · tool <nombre> [json] · calc <expr> · risk · defi <ACCIÓN> <monto> <slippage%> <cadena> · breaker_reset*` (`*` = pide aprobación humana). Cualquier otro texto va al oráculo si hay un núcleo activo. Frases como "estado de mi pedido" van al oráculo, no disparan `estado`.
+
+Límites declarados: FORENSIC no prueba la integridad del registro ni revisa binarios; `crypto weak` es búsqueda por patrones sobre texto pegado, no una auditoría de código; el texto de `mem` y de `crypto` nunca se vuelca a la auditoría (solo su longitud). Autonomía fija en SEMI (HITL perpetuo); no hay swarm, loop, sandbox de código ni REA-EVOLVE.
+
+Núcleo (CONEXIONES): **Ollama** (`http://IP-de-tu-PC:11434`, el servicio debe escuchar en la LAN) o **API /v1** (`https://…/v1` + clave). Se prueba antes de activarse. `http://` solo se acepta hacia red local; hosts públicos exigen `https://`. La API key se guarda cifrada (AES-GCM, AndroidKeyStore).
 
 ## Seguridad y reglas duras
 

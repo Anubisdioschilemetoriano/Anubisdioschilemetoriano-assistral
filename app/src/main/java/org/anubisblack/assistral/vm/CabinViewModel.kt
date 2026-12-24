@@ -29,6 +29,10 @@ import org.anubisblack.core.llm.OllamaEngine
 import org.anubisblack.core.llm.OpenAiCompatEngine
 import org.anubisblack.core.reasoning.PromptVault
 import org.anubisblack.core.risk.RiskHeatmap
+import org.anubisblack.core.status.AgentState
+import org.anubisblack.core.status.Status
+import java.time.LocalTime
+import java.time.format.DateTimeFormatter
 
 /** Fila de log para el panel Logs. */
 data class LogRow(val ts: String, val sev: String, val tag: String, val msg: String)
@@ -39,8 +43,11 @@ data class PendingHitl(val input: String, val reason: String)
 /** Eventos de una sola vez hacia la UI (no son estado: no deben repetirse al recomponer). */
 sealed interface UiEvent {
     data object LaunchStt : UiEvent
-    data object PickExportFile : UiEvent
+    data class PickExportFile(val kind: ExportKind) : UiEvent
 }
+
+/** Qué se está exportando al archivo que elige el operador (SAF). */
+enum class ExportKind(val noun: String) { AUDIT("auditoría"), MEMORY("memoria") }
 
 /** Estado vivo de la cabina. Todo refleja el core: nada de estado fantasma. */
 data class CabinUiState(
@@ -63,7 +70,16 @@ data class CabinUiState(
     val model: String = "",
     val hasApiKey: Boolean = false,
     val hitlMode: HitlMode = HitlMode.CONFIRM,
-    val pendingHitl: PendingHitl? = null
+    val pendingHitl: PendingHitl? = null,
+    val memoryCount: Int = 0,
+    val agentState: AgentState = AgentState.IDLE,
+    /** "<comando u oráculo> · HH:mm:ss" de la última entrada aceptada. */
+    val lastAction: String = "—",
+    /** Latencia del último ping correcto al núcleo; null si no hay. */
+    val engineLatencyMs: Long? = null,
+    val engineSyncedAt: String? = null,
+    val systemPromptCustom: Boolean = false,
+    val appVersion: String = ""
 )
 
 /**
@@ -75,7 +91,10 @@ class CabinViewModel(app: Application) : AndroidViewModel(app) {
 
     private val core = app as AssistralApp
     private val prefs = app.getSharedPreferences("assistral_prefs", Context.MODE_PRIVATE)
-    private val chat = ChatSession(core.engines, core.audit, PromptVault.GUARDIAN)
+    private val chat = ChatSession(
+        core.engines, core.audit,
+        prefs.getString(K_SYSTEM_PROMPT, null)?.takeIf { it.isNotBlank() } ?: PromptVault.GUARDIAN
+    )
 
     private val _state = MutableStateFlow(CabinUiState())
     val state: StateFlow<CabinUiState> = _state.asStateFlow()
@@ -85,6 +104,8 @@ class CabinViewModel(app: Application) : AndroidViewModel(app) {
 
     private var routeJob: Job? = null
     @Volatile private var apiKey: String = ""
+    /** El último turno falló (excepción interna o error del núcleo): alimenta el estado ERROR del agente. */
+    @Volatile private var lastFailed = false
 
     init {
         val hitl = HitlMode.entries.firstOrNull { it.name == prefs.getString(K_HITL, null) }
@@ -99,6 +120,8 @@ class CabinViewModel(app: Application) : AndroidViewModel(app) {
                 endpoint = prefs.getString(K_ENDPOINT, "").orEmpty(),
                 model = prefs.getString(K_MODEL, "").orEmpty(),
                 hasApiKey = apiKey.isNotEmpty(),
+                systemPromptCustom = prefs.contains(K_SYSTEM_PROMPT),
+                appVersion = core.versionName(),
                 terminal = listOf("ASSISTRAL ${core.versionName()} · escribe help")
             )
         }
@@ -119,6 +142,9 @@ class CabinViewModel(app: Application) : AndroidViewModel(app) {
         if (input.length > MAX_INPUT) { log("entrada demasiado larga (máx $MAX_INPUT caracteres)"); return false }
         if (_state.value.busy) { log("ocupado: espera la respuesta o pulsa DETENER"); return false }
         log("operador▸ $input")
+        lastFailed = false
+        val label = if (core.executor.isCommand(input)) input.substringBefore(' ').lowercase() else "oráculo"
+        _state.update { it.copy(lastAction = "$label · ${clock()}") }
         launchBusy {
             if (core.executor.isCommand(input)) exec(input) else talk(input)
         }
@@ -132,7 +158,7 @@ class CabinViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun launchBusy(block: suspend () -> Unit) {
-        _state.update { it.copy(busy = true) }
+        _state.update { it.copy(busy = true, agentState = Status.agent(true, lastFailed)) }
         routeJob = viewModelScope.launch {
             try {
                 block()
@@ -140,10 +166,11 @@ class CabinViewModel(app: Application) : AndroidViewModel(app) {
                 log("operación detenida")
                 throw e
             } catch (e: Exception) {
+                lastFailed = true
                 core.audit.log("SYSTEM", "ERROR", "fallo interno: ${e::class.java.simpleName}: ${e.message?.take(160)}")
                 log("error interno: ${e.message ?: e::class.java.simpleName}")
             } finally {
-                _state.update { it.copy(busy = false, streaming = "") }
+                _state.update { it.copy(busy = false, streaming = "", agentState = Status.agent(false, lastFailed)) }
                 refreshStatus()
             }
         }
@@ -154,10 +181,16 @@ class CabinViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun exec(input: String, approved: Boolean = false) {
         when (val r = core.executor.execute(input, approved = approved)) {
             is WhitelistExecutor.Result.Ok -> {
-                val isExport = input.trim().substringBefore(' ').lowercase() == "audit_export"
-                if (isExport && r.output == StandardCommands.EXPORT_SIGNAL) {
-                    log("elige dónde guardar el JSON de auditoría…")
-                    _events.send(UiEvent.PickExportFile)
+                // La señal solo cuenta si la emitió SU comando: `tool b64` podría devolver ese mismo texto.
+                val cmd = input.trim().substringBefore(' ').lowercase()
+                val kind = when {
+                    cmd == "audit_export" && r.output == StandardCommands.EXPORT_SIGNAL -> ExportKind.AUDIT
+                    cmd == "mem_export" && r.output == StandardCommands.MEM_EXPORT_SIGNAL -> ExportKind.MEMORY
+                    else -> null
+                }
+                if (kind != null) {
+                    log("elige dónde guardar el JSON de ${kind.noun}…")
+                    _events.send(UiEvent.PickExportFile(kind))
                 } else {
                     log(r.output)
                 }
@@ -220,18 +253,41 @@ class CabinViewModel(app: Application) : AndroidViewModel(app) {
                     core.voice.speak(ev.text)
                 }
                 is ChatSession.Event.Failed -> {
+                    lastFailed = true
                     _state.update { it.copy(streaming = "") }
                     log("error de núcleo: ${ev.message}")
                 }
                 ChatSession.Event.NoEngine ->
-                    log("sin núcleo: configúralo en Ajustes (Ollama / API /v1) o usa comandos (help)")
+                    log("sin núcleo: configúralo en CONEXIONES (Ollama / API /v1) o usa comandos (help)")
             }
         }
     }
 
     fun resetConversation() {
         chat.reset()
-        log("conversación reiniciada")
+        log("contexto del oráculo reiniciado")
+    }
+
+    // ── INTEGRAR: prompt de sistema ───────────────────────────────────
+
+    fun currentSystemPrompt(): String = chat.systemPrompt
+
+    /** null si se aplicó; si no, el motivo. Solo cambia las instrucciones del LLM: la lista blanca y el HITL no dependen de él. */
+    fun injectSystemPrompt(text: String): String? {
+        val err = chat.updateSystemPrompt(text)
+        if (err == null) {
+            prefs.edit().putString(K_SYSTEM_PROMPT, chat.systemPrompt).apply()
+            _state.update { it.copy(systemPromptCustom = true) }
+            log("prompt de sistema actualizado (${chat.systemPrompt.length} caracteres)")
+        }
+        return err
+    }
+
+    fun resetSystemPrompt() {
+        chat.updateSystemPrompt(PromptVault.GUARDIAN)
+        prefs.edit().remove(K_SYSTEM_PROMPT).apply()
+        _state.update { it.copy(systemPromptCustom = false) }
+        log("prompt de sistema restablecido al de fábrica")
     }
 
     // ── voz ───────────────────────────────────────────────────────────
@@ -267,24 +323,28 @@ class CabinViewModel(app: Application) : AndroidViewModel(app) {
         log("HITL → $effective")
     }
 
-    // ── exportación de auditoría (SAF) ────────────────────────────────
+    // ── exportación (SAF): auditoría o memoria ─────────────────────────
 
-    fun exportAuditTo(resolver: ContentResolver, uri: Uri?) {
+    fun exportTo(kind: ExportKind, resolver: ContentResolver, uri: Uri?) {
         if (uri == null) { log("exportación cancelada"); return }
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
-                    val bytes = core.audit.exportJson().toByteArray(Charsets.UTF_8)
+                    val json = when (kind) {
+                        ExportKind.AUDIT -> core.audit.exportJson()
+                        ExportKind.MEMORY -> core.memory.exportJson()
+                    }
+                    val bytes = json.toByteArray(Charsets.UTF_8)
                     val out = resolver.openOutputStream(uri, "wt") ?: error("no se pudo abrir el destino")
                     out.use { it.write(bytes) }
                     bytes.size
                 }
             }
             result.onSuccess {
-                core.audit.log("EXPORT", "INFO", "auditoría exportada ($it bytes)")
-                log("auditoría exportada a JSON ($it bytes)")
+                core.audit.log("EXPORT", "INFO", "${kind.noun} exportada ($it bytes)")
+                log("${kind.noun} exportada a JSON ($it bytes)")
             }.onFailure {
-                core.audit.log("EXPORT", "ERROR", "falló la exportación: ${it.message?.take(120)}")
+                core.audit.log("EXPORT", "ERROR", "falló la exportación de ${kind.noun}: ${it.message?.take(120)}")
                 log("falló la exportación: ${it.message}")
             }
             refreshStatus()
@@ -317,23 +377,33 @@ class CabinViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         register(type, valid, apiKey, model, announce = false)
-        pingInBackground()
+        pingCore()
     }
 
     private fun register(type: String, url: String, key: String, model: String, announce: Boolean) {
         val engine = buildEngine(type, url, key, model)
         core.engines.register(engine)
         core.engines.activeId = engine.id
-        _state.update { it.copy(engineOnline = null, endpoint = url, model = model) }
+        _state.update { it.copy(engineOnline = null, engineLatencyMs = null, engineSyncedAt = null, endpoint = url, model = model) }
         if (announce) log("núcleo activo: ${engine.displayName}")
     }
 
-    private fun pingInBackground() {
-        val engine = core.engines.active() ?: return
+    /** Comprueba el núcleo activo y registra latencia y hora de la última sincronización correcta. */
+    fun pingCore() {
+        val engine = core.engines.active()
+        if (engine == null) { log("núcleo LOCAL: no hay nada que comprobar"); return }
         viewModelScope.launch {
+            val t0 = System.nanoTime()
             val ok = try { engine.ping() } catch (e: CancellationException) { throw e } catch (_: Exception) { false }
+            val ms = (System.nanoTime() - t0) / 1_000_000
             if (core.engines.active()?.id == engine.id) {
-                _state.update { it.copy(engineOnline = ok) }
+                _state.update {
+                    it.copy(
+                        engineOnline = ok,
+                        engineLatencyMs = if (ok) ms else null,
+                        engineSyncedAt = if (ok) clock() else it.engineSyncedAt
+                    )
+                }
                 if (!ok) {
                     core.audit.log("CORE", "WARN", "${engine.id} sin respuesta al ping")
                     log("el núcleo ${engine.displayName} no responde: revisa URL, red y que el servicio esté en pie")
@@ -347,7 +417,7 @@ class CabinViewModel(app: Application) : AndroidViewModel(app) {
     fun useLocal(): String {
         core.engines.clearActive()
         prefs.edit().putString(K_ENGINE_TYPE, TYPE_LOCAL).apply()
-        _state.update { it.copy(engineOnline = null) }
+        _state.update { it.copy(engineOnline = null, engineLatencyMs = null, engineSyncedAt = null) }
         core.audit.log("CORE", "INFO", "modo LOCAL activado")
         refreshStatus()
         return "modo LOCAL activo: sin LLM; los comandos siguen disponibles"
@@ -362,13 +432,16 @@ class CabinViewModel(app: Application) : AndroidViewModel(app) {
         val key = keyInput.ifBlank { apiKey }
         return try {
             val engine = buildEngine(type, valid, key, model)
-            if (!engine.ping()) {
+            val t0 = System.nanoTime()
+            val pinged = engine.ping()
+            val ms = (System.nanoTime() - t0) / 1_000_000
+            if (!pinged) {
                 core.audit.log("CORE", "WARN", "ping falló para $type $valid")
                 "sin respuesta del núcleo. Revisa URL, red, clave y que el servicio esté en pie."
             } else {
                 persistEngine(type, valid, key, model)
                 register(type, valid, key, model, announce = true)
-                _state.update { it.copy(engineOnline = true) }
+                _state.update { it.copy(engineOnline = true, engineLatencyMs = ms, engineSyncedAt = clock()) }
                 refreshStatus()
                 "NÚCLEO OK · ${engine.displayName} activo"
             }
@@ -448,6 +521,7 @@ class CabinViewModel(app: Application) : AndroidViewModel(app) {
                 },
                 engineLabel = active?.displayName ?: "LOCAL",
                 breakerOpen = core.risk.breakerOpen(),
+                memoryCount = core.memory.size(),
                 logCount = events.size,
                 planSteps = core.lastPlanSteps.get(),
                 logs = events.map { e -> LogRow(e.ts.take(19), e.level, e.tag, e.message) },
@@ -455,6 +529,8 @@ class CabinViewModel(app: Application) : AndroidViewModel(app) {
             )
         }
     }
+
+    private fun clock(): String = LocalTime.now().format(CLOCK_FORMAT)
 
     override fun onCleared() {
         core.voice.stop()
@@ -473,6 +549,8 @@ class CabinViewModel(app: Application) : AndroidViewModel(app) {
         private const val K_API_KEY_SEALED = "apiKeySealed"
         private const val K_HITL = "hitl"
         private const val K_VOICE = "voice"
+        private const val K_SYSTEM_PROMPT = "systemPrompt"
+        private val CLOCK_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss")
 
         private const val MAX_TERMINAL_LINES = 400
         private const val MAX_INPUT = 2000

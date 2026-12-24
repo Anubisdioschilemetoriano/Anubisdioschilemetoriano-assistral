@@ -127,4 +127,26 @@ class ChatSessionTest {
         s.send("x").toList(); s.reset()
         assertEquals(listOf("system"), s.snapshot().map { it.role })
     }
+
+    @Test fun updateSystemPromptCambiaElPromptDeLosSiguientesTurnosSinTocarElHistorial() = runBlocking {
+        val engine = ScriptedEngine { tokens("ok") }
+        val s = session(engine)
+        s.send("uno").toList()
+        assertEquals(null, s.updateSystemPrompt("  Eres un auditor estricto.  "))
+        assertEquals("Eres un auditor estricto.", s.systemPrompt)
+        s.send("dos").toList()
+        assertEquals("SYS", engine.received[0].first().content)
+        assertEquals("Eres un auditor estricto.", engine.received[1].first().content)
+        assertEquals(listOf("system", "user", "assistant", "user", "assistant"), s.snapshot().map { it.role })
+        assertTrue(audit.entries.any { it.tag == "CHAT" && it.message.contains("25 caracteres") })
+        assertTrue(audit.entries.none { it.message.contains("auditor estricto") })   // el contenido no se audita
+    }
+
+    @Test fun updateSystemPromptRechazaVacioYExcesivoYConservaElAnterior() {
+        val s = session(null)
+        assertTrue(s.updateSystemPrompt("   ")!!.contains("vacío"))
+        assertTrue(s.updateSystemPrompt("x".repeat(ChatSession.MAX_SYSTEM_PROMPT + 1))!!.contains("demasiado largo"))
+        assertEquals("SYS", s.systemPrompt)
+        assertEquals(null, s.updateSystemPrompt("x".repeat(ChatSession.MAX_SYSTEM_PROMPT)))
+    }
 }

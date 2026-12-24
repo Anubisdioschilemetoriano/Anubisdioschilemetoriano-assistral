@@ -6,6 +6,7 @@ import org.anubisblack.core.audit.AuditTrail
 import org.anubisblack.core.exec.StandardCommands
 import org.anubisblack.core.exec.WhitelistExecutor
 import org.anubisblack.core.llm.EngineRegistry
+import org.anubisblack.core.memory.MemoryStore
 import org.anubisblack.core.reasoning.Plan
 import org.anubisblack.core.reasoning.ReasoningEngine
 import org.anubisblack.core.risk.RiskEngine
@@ -33,6 +34,8 @@ class AssistralApp : Application() {
         private set
     lateinit var engines: EngineRegistry
         private set
+    lateinit var memory: MemoryStore
+        private set
 
     /** Pasos del último plan emitido por el comando `plan` (lo muestra la órbita). */
     val lastPlanSteps = AtomicInteger(0)
@@ -58,7 +61,9 @@ class AssistralApp : Application() {
         )
         engines = EngineRegistry(audit)
         reasoning = ReasoningEngine(engines, executor, audit)
-        StandardCommands.register(executor, engines, risk, tools, reasoning, audit) { plan: Plan ->
+        memory = MemoryStore(File(filesDir, "memoria_omega.json"))
+        memory.loadWarning?.let { audit.log("SYSTEM", "WARN", "memoria: $it") }
+        StandardCommands.register(executor, engines, risk, tools, reasoning, audit, memory) { plan: Plan ->
             lastPlanSteps.set(plan.steps.size)
         }
         audit.log("SYSTEM", "INFO", "ASSISTRAL ${versionName()} despierta · 4 capas en pie")

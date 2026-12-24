@@ -13,6 +13,10 @@ data class CommandSpec(
     val destructive: Boolean = false,
     /** false = comando sin argumentos (`help`, `estado`…): con texto detrás NO es ese comando. */
     val acceptsArgs: Boolean = true,
+    /** false = el registro de auditoría guarda solo la longitud de los argumentos (texto pegado, notas). */
+    val logArgs: Boolean = true,
+    /** Valida los argumentos ANTES de pedir aprobación o ejecutar: devuelve el motivo de rechazo o null. */
+    val validate: (args: String) -> String? = { null },
     val handler: suspend (args: String) -> String
 )
 
@@ -50,14 +54,16 @@ class WhitelistExecutor(private val audit: AuditSink) {
      * devuelven NeedsApproval para pasar por HITL antes de correr.
      */
     suspend fun execute(input: String, dryRun: Boolean = false, approved: Boolean = false): Result {
-        if (input.length > MAX_INPUT) return Result.Rejected("entrada demasiado larga (máx $MAX_INPUT)")
+        if (input.length > MAX_INPUT) return reject("entrada demasiado larga (máx $MAX_INPUT)", "entrada de ${input.length} caracteres")
         val (name, args) = split(input) ?: return Result.Rejected("comando vacío")
-        val spec = commands[name] ?: return Result.Rejected("comando fuera de lista blanca: $name")
-        if (!spec.acceptsArgs && args.isNotEmpty()) return Result.Rejected("$name no admite argumentos")
+        val spec = commands[name] ?: return reject("comando fuera de lista blanca: $name", "fuera de lista blanca: ${name.take(40)}")
+        if (!spec.acceptsArgs && args.isNotEmpty()) return reject("$name no admite argumentos", "$name con argumentos no admitidos")
+        spec.validate(args)?.let { return reject("$name: $it", "$name con argumentos inválidos") }
+        val shown = if (spec.logArgs) "args='${args.take(MAX_LOGGED_ARGS)}'" else "args=<${args.length} caracteres>"
 
         if (dryRun) {
-            audit.log("EXEC", "INFO", "DRY-RUN $name args='$args'")
-            return Result.Ok("[DRY-RUN] ejecutaría: $name (${spec.description}) con args='$args'")
+            audit.log("EXEC", "INFO", "DRY-RUN $name $shown")
+            return Result.Ok("[DRY-RUN] ejecutaría: $name (${spec.description}) con ${if (spec.logArgs) "args='$args'" else "${args.length} caracteres de argumentos"}")
         }
         if (spec.destructive && !approved) {
             audit.log("EXEC", "WARN", "HITL requerido para $name")
@@ -65,7 +71,7 @@ class WhitelistExecutor(private val audit: AuditSink) {
         }
         return try {
             val out = spec.handler(args)
-            audit.log("EXEC", "INFO", "OK $name args='$args'")
+            audit.log("EXEC", "INFO", "OK $name $shown")
             Result.Ok(out)
         } catch (e: CancellationException) {
             throw e   // nunca tragarse la cancelación estructurada
@@ -73,6 +79,12 @@ class WhitelistExecutor(private val audit: AuditSink) {
             audit.log("EXEC", "ERROR", "FALLO $name: ${e.message}")
             Result.Rejected("fallo en $name: ${e.message}")
         }
+    }
+
+    /** Un rechazo también es evidencia: queda en la auditoría como BLOCK (lo usa FORENSIC). */
+    private fun reject(reason: String, auditMessage: String): Result.Rejected {
+        audit.log("EXEC", "BLOCK", auditMessage)
+        return Result.Rejected(reason)
     }
 
     private fun split(input: String): Pair<String, String>? {
@@ -84,5 +96,6 @@ class WhitelistExecutor(private val audit: AuditSink) {
 
     private companion object {
         const val MAX_INPUT = 2000
+        const val MAX_LOGGED_ARGS = 200
     }
 }

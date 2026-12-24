@@ -23,7 +23,7 @@ import org.anubisblack.core.llm.ThinkFilter
 class ChatSession(
     private val engines: EngineRegistry,
     private val audit: AuditSink,
-    private val systemPrompt: String,
+    initialSystemPrompt: String,
     private val maxTokens: Int = 1024,
     private val temperature: Double = 0.6,
     private val maxStoredMessages: Int = 200
@@ -39,6 +39,23 @@ class ChatSession(
     private val lock = Any()
     private val history = ArrayList<ChatMessage>()
 
+    /** Prompt de sistema vigente. Se cambia con [updateSystemPrompt]; cada turno usa el valor del momento. */
+    @Volatile var systemPrompt: String = initialSystemPrompt
+        private set
+
+    /**
+     * INTEGRAR → inyectar prompt de sistema. Rechaza vacío o excesivo; no toca el historial.
+     * Devuelve null si se aplicó o el motivo del rechazo. El contenido NO se audita (solo su longitud).
+     */
+    fun updateSystemPrompt(text: String): String? {
+        val clean = text.trim()
+        if (clean.isEmpty()) return "el prompt de sistema no puede estar vacío"
+        if (clean.length > MAX_SYSTEM_PROMPT) return "prompt demasiado largo (${clean.length} > $MAX_SYSTEM_PROMPT caracteres)"
+        systemPrompt = clean
+        audit.log("CHAT", "INFO", "prompt de sistema actualizado (${clean.length} caracteres)")
+        return null
+    }
+
     /** Historial completo tal como se almacena (system + turnos), para inspección y pruebas. */
     fun snapshot(): List<ChatMessage> = synchronized(lock) { listOf(ChatMessage.system(systemPrompt)) + history }
 
@@ -47,6 +64,10 @@ class ChatSession(
     /** Acota la memoria: el historial almacenado nunca pasa de [maxStoredMessages]. Requiere `lock`. */
     private fun capStored() {
         while (history.size > maxStoredMessages) history.removeAt(0)
+    }
+
+    companion object {
+        const val MAX_SYSTEM_PROMPT = 4000
     }
 
     fun send(userText: String): Flow<Event> = flow {

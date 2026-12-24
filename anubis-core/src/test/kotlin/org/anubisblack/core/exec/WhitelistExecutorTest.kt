@@ -67,4 +67,35 @@ class WhitelistExecutorTest {
         assertFailsWith<IllegalArgumentException> { WhitelistExecutor(audit).register(CommandSpec("dos palabras", "x") { "" }) }
         assertFailsWith<IllegalArgumentException> { WhitelistExecutor(audit).register(CommandSpec("", "x") { "" }) }
     }
+
+    @Test fun losRechazosQuedanAuditadosComoBlockSinVolcarLaEntrada() = runBlocking {
+        val e = executor()
+        e.execute("rm -rf /"); e.execute("echo " + "x".repeat(3000))
+        val blocks = audit.entries.filter { it.tag == "EXEC" && it.level == "BLOCK" }
+        assertEquals(2, blocks.size)
+        assertTrue(blocks[0].message.contains("rm"))
+        assertTrue(blocks[1].message.contains("3005"), blocks[1].message)
+        assertTrue(blocks.none { it.message.contains("xxxx") })
+    }
+    @Test fun noAdmiteArgumentosTambienSeAudita() = runBlocking {
+        val e = WhitelistExecutor(audit).apply { register(CommandSpec("solo", "x", acceptsArgs = false) { "ok" }) }
+        assertTrue(e.execute("solo algo") is WhitelistExecutor.Result.Rejected)
+        assertTrue(audit.has("EXEC", "BLOCK"))
+    }
+    @Test fun logArgsFalsoNoGuardaElTextoSoloLaLongitud() = runBlocking {
+        val e = WhitelistExecutor(audit).apply { register(CommandSpec("priv", "x", logArgs = false) { "ok" }) }
+        e.execute("priv mi-secreto-abc")
+        e.execute("priv mi-secreto-abc", dryRun = true)
+        assertTrue(audit.entries.none { it.message.contains("mi-secreto-abc") }, audit.entries.toString())
+        assertTrue(audit.entries.any { it.message.contains("<14 caracteres>") })
+    }
+    @Test fun validateRechazaAntesDeLaAprobacionHitl() = runBlocking {
+        val e = WhitelistExecutor(audit).apply {
+            register(CommandSpec("del", "x", destructive = true, validate = { if (it.toIntOrNull() == null) "id inválido" else null }) { "ok" })
+        }
+        val bad = e.execute("del abc")
+        assertTrue(bad is WhitelistExecutor.Result.Rejected && bad.reason.contains("id inválido"), bad.toString())
+        assertTrue(audit.has("EXEC", "BLOCK")); assertFalse(audit.has("EXEC", "WARN"))   // nunca llegó a HITL
+        assertTrue(e.execute("del 7") is WhitelistExecutor.Result.NeedsApproval)
+    }
 }

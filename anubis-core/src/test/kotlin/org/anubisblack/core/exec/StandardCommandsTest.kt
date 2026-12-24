@@ -4,6 +4,7 @@ import kotlinx.coroutines.runBlocking
 import org.anubisblack.core.audit.AuditTrail
 import org.anubisblack.core.exec.WhitelistExecutor.Result
 import org.anubisblack.core.llm.EngineRegistry
+import org.anubisblack.core.memory.MemoryStore
 import org.anubisblack.core.reasoning.Plan
 import org.anubisblack.core.reasoning.ReasoningEngine
 import org.anubisblack.core.risk.RiskEngine
@@ -23,10 +24,12 @@ class StandardCommandsTest {
     private val engines = EngineRegistry(audit)
     private val risk = RiskEngine(RiskLimits(500.0, 1000.0, 0.5, listOf("ethereum", "base", "arbitrum"), 2), audit)
     private val tools = ToolRegistry().also { BuiltinTools.registerAll(it) }
+    private val memFile = File.createTempFile("mem", ".json").also { it.delete(); it.deleteOnExit() }
+    private val memory = MemoryStore(memFile)
     private var lastPlan: Plan? = null
 
     init {
-        StandardCommands.register(executor, engines, risk, tools, ReasoningEngine(engines, executor, audit), audit) { lastPlan = it }
+        StandardCommands.register(executor, engines, risk, tools, ReasoningEngine(engines, executor, audit), audit, memory) { lastPlan = it }
     }
 
     private fun run(cmd: String, approved: Boolean = false) = runBlocking { executor.execute(cmd, approved = approved) }
@@ -34,7 +37,8 @@ class StandardCommandsTest {
 
     @Test fun todoLoQueAnunciaHelpEstaRegistrado() {
         val names = executor.list().map { it.name }.toSet()
-        for (n in listOf("help", "estado", "tools", "tool", "calc", "risk", "audit", "audit_export", "breaker_reset", "plan", "defi")) {
+        for (n in listOf("help", "estado", "tools", "tool", "calc", "risk", "audit", "audit_export", "breaker_reset", "plan", "defi",
+            "mem", "mem_del", "mem_prune", "mem_dedup", "mem_export", "forensic", "crypto")) {
             assertTrue(n in names, "falta $n")
         }
         val help = out("help")
@@ -105,5 +109,80 @@ class StandardCommandsTest {
         val r = run("breaker_reset ya", approved = true)
         assertTrue(r is Result.Rejected, "resultado: $r")
         assertTrue(run("estado extra") is Result.Rejected)
+    }
+
+    // ── MEMORIA ───────────────────────────────────────────────────────
+
+    @Test fun memGuardaListaMuestraYBusca() {
+        assertTrue(out("mem").contains("memoria vacía"))
+        assertTrue(out("mem add comprar café").startsWith("guardada #1"))
+        assertTrue(out("mem add revisar el PR").startsWith("guardada #2"))
+        val list = out("mem")
+        assertTrue(list.contains("#1") && list.contains("#2") && list.contains("2/500"))
+        assertTrue(out("mem show 2").contains("revisar el PR"))
+        assertEquals("no existe #9", out("mem show 9"))
+        assertTrue(out("mem find CAFÉ").contains("#1"))
+        assertEquals("sin coincidencias", out("mem find zzz"))
+        assertTrue(out("mem add").startsWith("no guardada"))
+        assertTrue(out("mem raro").startsWith("uso:"))
+    }
+
+    @Test fun memBorrarPodarDedupYExportarExigenAprobacion() {
+        out("mem add uno"); out("mem add dos"); out("mem add UNO"); out("mem add tres")
+        for (c in listOf("mem_del 1", "mem_prune 2", "mem_dedup", "mem_export")) {
+            assertTrue(run(c) is Result.NeedsApproval, "$c debe pedir HITL")
+        }
+        assertEquals(4, memory.size())   // nada se ejecutó sin aprobar
+        assertEquals("duplicados eliminados: 1; quedan 3", (run("mem_dedup", approved = true) as Result.Ok).output)
+        assertEquals("nota #1 borrada", (run("mem_del 1", approved = true) as Result.Ok).output)
+        assertTrue((run("mem_del 1", approved = true) as Result.Ok).output.startsWith("no se borró"))
+        assertEquals("podadas 1 notas; quedan 1", (run("mem_prune 1", approved = true) as Result.Ok).output)
+        assertEquals(StandardCommands.MEM_EXPORT_SIGNAL, (run("mem_export", approved = true) as Result.Ok).output)
+    }
+
+    @Test fun memArgumentosInvalidosSeRechazanAntesDePedirAprobacion() {
+        for (c in listOf("mem_del", "mem_del abc", "mem_prune", "mem_prune -1", "mem_prune x")) {
+            val r = run(c)
+            assertTrue(r is Result.Rejected, "$c → $r")
+        }
+        assertTrue(run("mem_dedup 3") is Result.Rejected)
+    }
+
+    @Test fun memExportarVaciaNoAbreSelector() {
+        assertEquals("memoria vacía: nada que exportar", (run("mem_export", approved = true) as Result.Ok).output)
+    }
+
+    @Test fun elContenidoDeLaMemoriaYDelTextoCriptoNoSeVuelcaALaAuditoria() {
+        out("mem add secreto-del-operador-123")
+        out("crypto weak md5 de mi-clave-privada-456")
+        val dump = audit.recent(100).joinToString("\n") { it.message }
+        assertTrue(!dump.contains("secreto-del-operador-123"), "la nota no debe estar en la auditoría")
+        assertTrue(!dump.contains("mi-clave-privada-456"), "el texto auditado no debe estar en la auditoría")
+        assertTrue(dump.contains("OK mem args=<"))
+    }
+
+    // ── FORENSIC / CRIPTO ─────────────────────────────────────────────
+
+    @Test fun forensicAnalizaLaAuditoriaRealYDeclaraSuAlcance() {
+        audit.log("SYSTEM", "FATAL", "CRASH en main: java.lang.IllegalStateException: x")
+        val text = out("forensic")
+        assertTrue(text.contains("[ALERTA]") && text.contains("Cierres inesperados"), text)
+        assertTrue(text.contains("no prueba integridad"))
+    }
+
+    @Test fun rechazosDelEjecutorQuedanAuditadosComoBlock() {
+        run("rm -rf /")
+        assertTrue(audit.recent(10).any { it.tag == "EXEC" && it.level == "BLOCK" && it.message.contains("fuera de lista blanca") })
+    }
+
+    @Test fun cryptoWeakPqcYUsoSonReales() {
+        assertTrue(out("crypto weak usamos MD5 y RC4 con ECB").let { it.contains("MD5") && it.contains("RC4") && it.contains("ECB") })
+        assertTrue(out("crypto weak AES-256-GCM con SHA-256").contains("sin algoritmos débiles"))
+        assertTrue(out("crypto pqc").contains("ML-KEM"))
+        assertEquals("SHA-256 ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb", out("crypto hash a"))
+        assertTrue(out("crypto hash \"comillas\" y {llaves}").startsWith("SHA-256 "))   // el texto se escapa como JSON
+        assertTrue(out("crypto hash").startsWith("uso:"))
+        assertTrue(out("crypto weak").startsWith("uso:"))
+        assertTrue(out("crypto").startsWith("uso:"))
     }
 }
